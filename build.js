@@ -52,4 +52,10 @@ execSync(
 
 const size = fs.statSync(outExe).size;
 console.log(`\n完成：dist/RokidCapture.exe  ${(size / 1048576).toFixed(1)} MB`);
+
+/* 不要把 rcedit 加到这里。
+ * pkg 打的 exe 末尾挂着它自己的快照数据段，rcedit 改写资源节时会把它写坏，
+ * 现象是启动直接报 `Pkg: Error reading from file.`，而且不会给出任何线索。
+ * 图标走桌面快捷方式（建桌面图标.ps1 里的 IconLocation）就够了。 */
+
 console.log('分发时把 dist/RokidCapture.exe 和 bin/ 文件夹放在一起。');
