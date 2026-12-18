@@ -1,0 +1,18 @@
+# 依赖
+node_modules/
+
+# 运行时产生
+captures/
+logs/
+*.log
+
+# 构建中间产物（inline-html.js 由 build.js 自动生成）
+inline-html.js
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 分发包（在 Releases 里发，不进仓库）
+dist/*.zip

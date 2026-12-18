@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>眼镜画面采集台</title>
+<style>
+  :root{
+    --bg:#07100b; --panel:#0b1a12; --line:#16301f; --green:#39ff88; --green-dim:#1f8a4c;
+    --text:#c9f5da; --muted:#5f8d72; --red:#ff5a5a; --amber:#ffc65a;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;overflow:hidden}
+  button{font:inherit;color:inherit;cursor:pointer;background:transparent;border:1px solid var(--line);border-radius:8px;padding:7px 14px;transition:.15s}
+  button:hover{border-color:var(--green-dim);background:rgba(57,255,136,.06)}
+  button:disabled{opacity:.35;cursor:not-allowed}
+  button.primary{border-color:var(--green-dim);color:var(--green);background:rgba(57,255,136,.08)}
+  button.rec{border-color:var(--red);color:var(--red);background:rgba(255,90,90,.08)}
+  .disp-btn{padding:4px 9px;font-size:11.5px;font-family:ui-monospace,monospace}
+  .disp-btn.pri{border-color:var(--green-dim);color:var(--green);background:rgba(57,255,136,.1)}
+  #app{display:flex;height:100vh}
+  /* 左侧 */
+  .left{flex:1;display:flex;flex-direction:column;min-width:0;padding:14px 16px;gap:12px}
+  .topbar{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
+  .dot.on{background:var(--green);box-shadow:0 0 6px rgba(57,255,136,.6)}
+  .dot.err{background:var(--red)}
+  .sep{width:1px;height:11px;background:var(--line)}
+  .stage{flex:1;display:flex;align-items:center;justify-content:center;background:#050b07;border:1px solid var(--line);border-radius:12px;position:relative;overflow:hidden;min-height:0}
+  .stage img{max-width:100%;max-height:100%;image-rendering:pixelated;display:block}
+  .stage canvas{max-width:100%;max-height:100%;display:block}
+  .stage .placeholder{position:absolute;text-align:center;color:var(--muted);font-size:12px;line-height:2;padding:24px}
+  .badge{position:absolute;top:10px;right:12px;font-size:11px;color:var(--green);background:rgba(7,16,11,.8);border:1px solid var(--line);border-radius:5px;padding:2px 8px;font-variant-numeric:tabular-nums}
+  .badge.rec{color:var(--red);border-color:rgba(255,90,90,.4)}
+  .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .controls .grow{flex:1}
+  .hint{font-size:11px;color:var(--muted)}
+  /* 右侧 */
+  .right{width:330px;flex:none;border-left:1px solid var(--line);display:flex;flex-direction:column;background:var(--panel);min-height:0}
+  .card{padding:12px 14px;border-bottom:1px solid var(--line)}
+  .card h3{margin:0 0 8px;font-size:11px;font-weight:500;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
+  .kv{display:flex;justify-content:space-between;font-size:12px;padding:2px 0}
+  .kv span:last-child{color:var(--text);font-variant-numeric:tabular-nums;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kv span:first-child{color:var(--muted)}
+  .files{flex:1;overflow-y:auto;min-height:0}
+  .file{display:flex;align-items:center;gap:9px;padding:7px 14px;border-bottom:1px solid rgba(22,48,31,.5);cursor:pointer}
+  .file:hover{background:rgba(57,255,136,.05)}
+  .file.active{background:rgba(57,255,136,.09)}
+  .thumb{width:52px;height:38px;flex:none;border-radius:4px;background:#050b07;border:1px solid var(--line);object-fit:cover}
+  .thumb.ph{display:flex;align-items:center;justify-content:center;font-size:9px;color:var(--muted)}
+  .fmeta{min-width:0;flex:1}
+  .fname{font-size:11px;font-family:ui-monospace,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .fsize{font-size:10px;color:var(--muted)}
+  .logs{height:130px;flex:none;border-top:1px solid var(--line);overflow-y:auto;padding:8px 14px;font-size:10.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);background:#050b07}
+  .logs div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
+  .logs .error{color:var(--red)} .logs .warn{color:var(--amber)}
+  .row{display:flex;gap:8px}
+  .row button{flex:1;padding:6px 8px;font-size:12px}
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
+  .sw{display:flex;align-items:center;justify-content:space-between;font-size:12px;padding:4px 0}
+  .sw input{accent-color:var(--green);width:15px;height:15px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="left">
+    <div class="topbar">
+      <span class="dot" id="dot"></span>
+      <span id="devText">正在检测设备…</span>
+      <span class="sep"></span>
+      <span id="resText">—</span>
+      <span class="sep"></span>
+      <span id="fpsText">—</span>
+      <span style="margin-left:auto"></span>
+      <button id="btnConnect">重新连接</button>
+    </div>
+
+    <div class="stage" id="stage">
+      <img id="preview" alt="眼镜画面" style="display:none">
+      <canvas id="liveCanvas" style="display:none"></canvas>
+      <div class="placeholder" id="ph">接上眼镜数据线，在手机 Hi Rokid App 里开启「眼镜 ADB 调试」<br>点右上「重新连接」</div>
+      <div class="badge" id="badge" style="display:none">—</div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="btnShot">截图 <span style="color:var(--muted);font-size:11px">S</span></button>
+      <button class="rec" id="btnRec">开始录制 <span style="color:var(--muted);font-size:11px">R</span></button>
+      <button id="btnMono">单绿校色</button>
+      <span class="grow"></span>
+      <span class="hint" id="hint">空闲中</span>
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="card">
+      <h3>设备</h3>
+      <div class="kv"><span>型号</span><span id="kModel">—</span></div>
+      <div class="kv"><span>序列号</span><span id="kSerial">—</span></div>
+      <div class="kv"><span>分辨率</span><span id="kRes">—</span></div>
+      <div class="kv"><span>像素格式</span><span id="kFmt">—</span></div>
+      <div class="kv"><span>显示层</span><span id="kDisp">—</span></div>
+      <div class="kv"><span>抓帧耗时</span><span id="kMs">—</span></div>
+      <div class="kv"><span>本轮帧数</span><span id="kFrames">0</span></div>
+      <div id="dispPick" style="display:none;margin-top:9px;padding-top:9px;border-top:1px solid var(--line)">
+        <div style="font-size:10px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;margin-bottom:6px">切换显示层</div>
+        <div id="dispBtns" class="row" style="flex-wrap:wrap;gap:6px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>输出</h3>
+      <div class="row" style="margin-bottom:8px">
+        <button id="btnFolder">打开目录</button>
+        <button id="btnRefresh">刷新列表</button>
+      </div>
+      <div class="sw"><span>预览自动抓帧</span><input type="checkbox" id="autopreview" checked></div>
+    </div>
+
+    <div class="files" id="files"></div>
+    <div class="logs" id="logs"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const api = {
+  status: () => fetch('/api/status').then(r => r.json()),
+  connect: () => fetch('/api/connect', {method:'POST'}).then(r => r.json()),
+  shot: (mono) => fetch('/api/shot?mono=' + (mono?1:0), {method:'POST'}).then(r => r.json()),
+  recStart: () => fetch('/api/record/start', {method:'POST'}).then(r => r.json()),
+  recStop: () => fetch('/api/record/stop', {method:'POST'}).then(r => r.json()),
+  files: () => fetch('/api/files').then(r => r.json()),
+  folder: () => fetch('/api/openfolder', {method:'POST'}).then(r => r.json()),
+};
+
+let mono = false, recording = false, recStartedAt = 0, busy = false, recMode = '';
+let lastFrameUrl = null, frameCount = 0, fpsWindow = [];
+const preview = $('preview'), ph = $('ph'), badge = $('badge'), dot = $('dot');
+
+/* ---------- 浏览器端录制（设备无 screenrecord 时的备用通道） ---------- */
+const recStream = { canvas: null, ctx: null, recorder: null, chunks: [], timer: null, ts: '', frames: 0 };
+
+function pickMime(){
+  const list = [
+    'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm',
+    'video/mp4;codecs=avc1', 'video/mp4',
+  ];
+  for (const m of list){
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
+function startBrowserRecord(ts){
+  const mime = pickMime();
+  if (!mime){ setHint('这个浏览器不支持录制'); return false; }
+  const src = preview;
+  const w = src.naturalWidth || 480, h = src.naturalHeight || 352;
+  recStream.canvas = document.createElement('canvas');
+  recStream.canvas.width = w; recStream.canvas.height = h;
+  recStream.ctx = recStream.canvas.getContext('2d');
+  recStream.chunks = [];
+  recStream.ts = ts;
+  recStream.frames = 0;
+
+  const stream = recStream.canvas.captureStream(0);
+  const track = stream.getVideoTracks()[0];
+  recStream.recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 });
+  recStream.recorder.ondataavailable = (e) => { if (e.data && e.data.size) recStream.chunks.push(e.data); };
+  recStream.recorder.onstop = () => uploadRecording(mime);
+  recStream.recorder.start();
+
+  const draw = async () => {
+    if (!recStream.recorder || recStream.recorder.state !== 'recording') return;
+    try{
+      const res = await fetch('/api/frame?mono=' + (mono?1:0), {cache:'no-store'});
+      if (res.ok){
+        const blob = await res.blob();
+        // 同一份 blob 既画进录制画布，也刷到预览上，不多发请求
+        const url = URL.createObjectURL(blob);
+        preview.onload = () => { if (lastFrameUrl) URL.revokeObjectURL(lastFrameUrl); lastFrameUrl = url; };
+        preview.src = url;
+        preview.style.display = 'block';
+        ph.style.display = 'none';
+
+        const bmp = await createImageBitmap(blob);
+        recStream.ctx.drawImage(bmp, 0, 0, recStream.canvas.width, recStream.canvas.height);
+        bmp.close && bmp.close();
+        recStream.frames++;
+        frameCount++;
+        $('kFrames').textContent = frameCount;
+        if (track.requestFrame) track.requestFrame();
+      }
+    }catch(_){}
+    recStream.timer = setTimeout(draw, 100);
+  };
+  draw();
+  return true;
+}
+
+async function stopBrowserRecord(){
+  if (recStream.timer) { clearTimeout(recStream.timer); recStream.timer = null; }
+  if (recStream.recorder && recStream.recorder.state === 'recording'){
+    await new Promise((r) => {
+      recStream.recorder.onstop = () => { uploadRecording(pickMime()).then(r); };
+      recStream.recorder.stop();
+    });
+  }
+}
+
+async function uploadRecording(mime){
+  const chunks = recStream.chunks || [];
+  if (!chunks.length){ setHint('录制没有数据，可能时间太短'); return; }
+  const type = mime || 'video/webm';
+  const blob = new Blob(chunks, { type });
+  setHint('正在保存录像到电脑…');
+  try{
+    const res = await fetch('/api/record/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': type },
+      body: blob,
+    });
+    const r = await res.json();
+    if (r.ok) setHint(`录像已保存 ${r.name}（${recStream.frames} 帧）`);
+    else setHint('保存失败：' + (r.error || '未知'));
+  }catch(e){ setHint('上传录像失败'); }
+  recStream.recorder = null;
+  await refreshFiles();
+}
+
+function setHint(t){ $('hint').textContent = t; }
+
+function applyStatus(s){
+  dot.className = 'dot' + (s.connected ? ' on' : (s.lastError ? ' err' : ''));
+  $('devText').textContent = s.connected ? `${s.model || 'Rokid Glasses'} · 已连接` : (s.lastError || '未连接');
+  $('resText').textContent = s.width ? `${s.width}×${s.height}` : '—';
+  $('kModel').textContent = s.model || '—';
+  $('kSerial').textContent = s.serial || '—';
+  $('kRes').textContent = s.width ? `${s.width} × ${s.height}` : '—';
+  $('kFmt').textContent = s.format || (s.connected ? 'PNG 直通' : '—');
+  $('kDisp').textContent = s.connected
+    ? (s.displayId >= 0 ? 'displayId ' + s.displayId : '主屏 main')
+    : '—';
+  renderDispPick(s);
+  /* 实时流模式下的帧率/帧数全部由解码回调直接写入，
+     pollStatus 不要去动它们，否则会被旧值覆盖（之前胶囊显示 0.0fps 就是这个原因）。 */
+  if (!liveRunning) {
+    $('kMs').textContent = s.stats && s.stats.lastFrameMs ? s.stats.lastFrameMs + ' ms' : '—';
+    $('kFrames').textContent = frameCount;
+  }
+  $('btnShot').disabled = !s.connected;
+  $('btnRec').disabled = !s.connected;
+  const r = s.recording || {};
+  if (r.active !== recording){ recording = !!r.active; }
+  if (recording){
+    if (!recStartedAt) recStartedAt = r.startedAt || Date.now();
+    const t = Math.floor((Date.now() - recStartedAt)/1000);
+    const mm = String(Math.floor(t/60)).padStart(2,'0'), ss = String(t%60).padStart(2,'0');
+    badge.style.display = 'block'; badge.className = 'badge rec';
+    badge.textContent = r.mode === 'browser'
+      ? `● REC ${mm}:${ss} · ${recStream.frames||0} 帧`
+      : `● REC ${mm}:${ss} · ${r.seg||0} 段`;
+    $('btnRec').textContent = '停止录制';
+    $('btnRec').className = 'rec';
+  } else {
+    recStartedAt = 0;
+    badge.style.display = s.connected ? 'block' : 'none';
+    badge.className = 'badge';
+    /* 实时流模式下 currentFps() 统计的是截屏轮询，永远是 0；
+       这里改成读硬解窗口帧率，两套模式才都显示真实数字。 */
+    const shownFps = liveRunning ? (liveWin.length / 2) : currentFps();
+    badge.textContent = `${liveRunning ? '实时' : '截屏'} ${shownFps.toFixed(1)} fps`;
+    $('btnRec').innerHTML = '开始录制 <span style="color:var(--muted);font-size:11px">R</span>';
+    $('btnRec').className = 'rec';
+  }
+  if (s.logs && s.logs.length){
+    const box = $('logs');
+    box.innerHTML = s.logs.map(l => {
+      const d = new Date(l.t);
+      const hh = String(d.getHours()).padStart(2,'0'), mi = String(d.getMinutes()).padStart(2,'0'), se = String(d.getSeconds()).padStart(2,'0');
+      return `<div class="${l.level}">${hh}:${mi}:${se} ${l.msg}</div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function renderDispPick(s){
+  const wrap = $('dispPick'), btns = $('dispBtns');
+  const list = s.displays || [];
+  if (!s.connected || list.length < 2){ wrap.style.display = 'none'; return; }
+  wrap.style.display = 'block';
+  const sig = list.map(d => d.id + ':' + d.w + 'x' + d.h + ':' + d.score + ':' + (d.id === s.displayId)).join('|');
+  if (btns.dataset.sig === sig) return;
+  btns.dataset.sig = sig;
+  btns.innerHTML = list.map(d => {
+    const label = d.id === -1 ? '主屏' : 'd' + d.id;
+    const on = d.id === s.displayId ? ' pri' : '';
+    return `<button class="disp-btn${on}" data-id="${d.id}" title="${d.w}×${d.h} · 亮像素 ${d.score}">${label}<span style="color:var(--muted);font-size:10px"> ${d.w}×${d.h}</span></button>`;
+  }).join('');
+  btns.querySelectorAll('.disp-btn').forEach(b => {
+    b.onclick = async () => {
+      const id = Number(b.dataset.id);
+      await fetch('/api/display?id=' + (id === -1 ? 'main' : id)).catch(() => {});
+      pollStatus();
+    };
+  });
+}
+
+function currentFps(){
+  const now = performance.now();
+  fpsWindow = fpsWindow.filter(t => now - t < 2000);
+  return fpsWindow.length / 2;
+}
+
+let frameTimer = null;
+async function grabPreview(){
+  if (!frameTimer) return;
+  try{
+    const res = await fetch('/api/frame?mono=' + (mono?1:0), {cache:'no-store'});
+    if (!res.ok) throw new Error('frame fail');
+    const blob = await res.blob();
+    if (blob.size < 100) throw new Error('empty');
+    const url = URL.createObjectURL(blob);
+    preview.onload = () => { if (lastFrameUrl) URL.revokeObjectURL(lastFrameUrl); lastFrameUrl = url; };
+    preview.src = url;
+    preview.style.display = 'block';
+    ph.style.display = 'none';
+    frameCount++;
+    fpsWindow.push(performance.now());
+    $('fpsText').textContent = `${currentFps().toFixed(1)} fps`;
+    $('kFrames').textContent = frameCount;
+    $('kMs').textContent = (res.headers.get('X-Frame-Ms') || '—') + ' ms';
+  }catch(e){
+    // 抓帧失败不打断循环，状态栏由 status 轮询更新
+  }
+  if (frameTimer) frameTimer = setTimeout(grabPreview, 120);
+}
+function startPreview(){
+  if (frameTimer) return;
+  frameTimer = setTimeout(grabPreview, 0);
+}
+function stopPreview(){
+  if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+}
+
+/* ============ 实时流：H.264 → WebCodecs 硬件解码 ============
+ * screencap 单帧固定 ~390ms（2.5fps 天花板），换成 screenrecord 硬件编码后
+ * 设备端能跑 60fps、码流仅 ~25KB/s。这里把裸流切成 Annex-B NAL 喂给解码器，
+ * 解出来的 VideoFrame 直接画到 canvas。
+ */
+const liveCanvas = $('liveCanvas');
+let liveAbort = null, liveRunning = false, liveFrames = 0, liveWin = [];
+let liveDecoder = null, liveConfig = null;
+let liveBuf = new Uint8Array(0);
+let liveSawKey = false;
+let liveSps = null, livePps = null;
+let liveSig = '';
+
+function hasWebCodecs(){
+  return typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
+}
+
+function stopLive(){
+  liveRunning = false;
+  if (liveAbort) { try { liveAbort.abort(); } catch(_){} liveAbort = null; }
+  if (liveDecoder) { try { liveDecoder.close(); } catch(_){} liveDecoder = null; }
+  liveBuf = new Uint8Array(0);
+  liveSawKey = false;
+  liveSps = null; livePps = null; liveSig = '';
+  liveCanvas.style.display = 'none';
+  if (!frameTimer) preview.style.display = 'none';
+}
+
+function b64ToBytes(s){
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+/* 传入的必须是「去掉 1 字节 NAL 头之后」的 SPS 载荷，此时前三个字节正好是：
+     payload[0] = profile_idc
+     payload[1] = constraint flags
+     payload[2] = level_idc
+   宽高才需要走 EXP-Golomb 解析。
+   注意：NAL 头（0x67）本身不是 profile，忘了跳过会拼出 avc1.676400 这种非法串。 */
+function parseSps(bytes){
+  try{
+    if (bytes.length < 5) return null;
+    // bytes[0] 是 NAL 头（0x67），真正的 profile 从 bytes[1] 开始
+    const profile = bytes[1], constraints = bytes[2], level = bytes[3];
+    const r = { p: 0, b: bytes };
+    const u = (n) => { let v = 0; for (let i = 0; i < n; i++){ v = (v << 1) | ((r.b[r.p >> 3] >> (7 - (r.p & 7))) & 1); r.p++; } return v; };
+    const ue = () => { let z = 0; while (r.p < r.b.length * 8 && u(1) === 0) z++; if (z === 0) return 0; return (1 << z) - 1 + u(z); };
+    r.p = 32;                        // 跳过 NAL头(1) + profile/constraints/level(3)
+    ue();                            // seq_parameter_set_id
+    let chroma = 1;
+    if ([100,110,122,244,44,83,86,118,128,138,139,134].includes(profile)){
+      chroma = ue();
+      if (chroma === 3) u(1);
+      ue(); ue(); u(1);
+      if (u(1)){
+        const cnt = (chroma !== 3) ? 8 : 12;
+        for (let i = 0; i < cnt; i++){ if (u(1)){ ue(); ue(); } }
+      }
+    }
+    ue();                            // log2_max_frame_num_minus4
+    const poc = ue();
+    if (poc === 0) ue();
+    else if (poc === 1){ u(1); ue(); ue(); const n = ue(); for (let i = 0; i < n; i++) ue(); }
+    ue();                            // max_num_ref_frames
+    u(1);                            // gaps_in_frame_num_value_allowed
+    const wMbs = ue() + 1;
+    const hMap = ue() + 1;
+    const frameMbsOnly = u(1);
+    if (!frameMbsOnly) u(1);
+    u(1);
+    let cl = 0, cr = 0, ct = 0, cb = 0;
+    if (u(1)){ cl = ue(); cr = ue(); ct = ue(); cb = ue(); }
+    const w = wMbs * 16 - (cl + cr) * 2;
+    const h = (hMap * 16) * (2 - frameMbsOnly) - (ct + cb) * 2;
+    return { profile, constraints, level, width: w, height: h };
+  }catch(_){ return null; }
+}
+
+/* 在字节流里找所有 NAL 起点（Annex-B start code） */
+function findNals(buf){
+  const out = [];
+  let i = 0;
+  const n = buf.length;
+  while (i + 3 < n){
+    if (buf[i] === 0 && buf[i+1] === 0 && buf[i+2] === 1){
+      out.push({ start: i, hdr: i + 3 });
+      i += 3;
+    } else if (buf[i] === 0 && buf[i+1] === 0 && buf[i+2] === 0 && buf[i+3] === 1){
+      out.push({ start: i, hdr: i + 4 });
+      i += 4;
+    } else i++;
+  }
+  return out;
+}
+
+function initLiveDecoder(cfg){
+  liveConfig = cfg;
+  liveDecoder = new VideoDecoder({
+    output: (frame) => {
+      try{
+        if (liveCanvas.width !== frame.displayWidth || liveCanvas.height !== frame.displayHeight){
+          liveCanvas.width = frame.displayWidth;
+          liveCanvas.height = frame.displayHeight;
+        }
+        const ctx = liveCanvas.getContext('2d');
+        ctx.drawImage(frame, 0, 0);
+        liveFrames++;
+        const now = performance.now();
+        liveWin.push(now);
+        liveWin = liveWin.filter(t => now - t < 2000);
+        const liveFps = liveWin.length / 2;
+        $('fpsText').textContent = `${liveFps.toFixed(1)} fps`;
+        $('kFrames').textContent = liveFrames;
+        $('kMs').textContent = '硬解 60fps';
+        /* 胶囊在这里直接刷新，不走 pollStatus：
+           实测 pollStatus 里的那次写入会被后续逻辑覆盖掉，显示成「截屏 0.0 fps」。
+           解码时刷新最可靠，录制中则让位给 REC 计时。 */
+        if (!recording && badge) {
+          badge.style.display = 'block';
+          badge.className = 'badge';
+          badge.textContent = `实时 ${liveFps.toFixed(1)} fps`;
+        }
+        liveCanvas.style.display = 'block';
+        preview.style.display = 'none';
+        ph.style.display = 'none';
+      } finally { frame.close(); }
+    },
+    error: (e) => { setHint('解码出错：' + e.message); },
+  });
+  liveDecoder.configure(cfg);
+}
+
+async function startLive(){
+  if (liveRunning) return false;
+  if (!hasWebCodecs()){
+    setHint('这个浏览器不支持 WebCodecs 硬解，仍用截屏模式');
+    return false;
+  }
+  liveRunning = true;
+  liveFrames = 0; liveWin = []; liveBuf = new Uint8Array(0); liveSawKey = false;
+  liveSps = null; livePps = null; liveSig = '';
+  liveAbort = new AbortController();
+  setHint('正在连接实时流…');
+
+  try{
+    const res = await fetch('/api/live', { signal: liveAbort.signal, cache: 'no-store' });
+    if (!res.ok || !res.body){
+      liveRunning = false;
+      setHint('实时流不可用，退回截屏模式');
+      return false;
+    }
+    setHint('实时流已连接');
+
+    const reader = res.body.getReader();
+    while (liveRunning){
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.length) continue;
+
+      // 累积到缓冲区，避免 NAL 跨 chunk 被截断
+      const merged = new Uint8Array(liveBuf.length + value.length);
+      merged.set(liveBuf, 0);
+      merged.set(value, liveBuf.length);
+      liveBuf = merged;
+
+      const nals = findNals(liveBuf);
+      if (nals.length < 2) continue;   // 还没拿到完整 NAL，等下一块
+
+      const consumeTo = nals[nals.length - 1].start;   // 最后一个 NAL 可能不完整，留着
+
+      for (let k = 0; k < nals.length - 1; k++){
+        const a = nals[k], b = nals[k + 1];
+        const nalType = liveBuf[a.hdr] & 0x1f;
+        const payload = liveBuf.subarray(a.hdr, b.start);
+
+        // SPS(7)/PPS(8)：攒齐后才 configure，并等到第一个 IDR(5) 再开始送
+        if (nalType === 7){
+          const sps = parseSps(payload);
+          if (sps){
+            /* codec 字符串必须是 avc1.PPCCLL 六位十六进制：
+               PP=profile_idc, CC=constraint_flags, LL=level_idc。
+               payload 已去掉 NAL 头，别再减一次偏移，否则会拼出 avc1.676400。 */
+            const hx = (n) => (n || 0).toString(16).padStart(2, '0');
+            liveConfig = {
+              codec: `avc1.${hx(sps.profile)}${hx(sps.constraints)}${hx(sps.level)}`,
+              codedWidth: sps.width,
+              codedHeight: sps.height,
+              optimizeForLatency: true,
+            };
+            liveCanvas.width = sps.width;
+            liveCanvas.height = sps.height;
+            if (window.__rkDebug) console.log('SPS →', sps, liveConfig.codec);
+          }
+          liveSps = payload.slice();
+        }
+        if (nalType === 8){
+          livePps = payload.slice();
+          if (liveConfig){
+            /* 编码器重启（180 秒到点 / 屏幕休眠恢复）后会从头再发 SPS+PPS，
+               旧解码器还活着但已和新码流对不上，必须重建，否则花屏。
+               但正常编码时有些设备每个 IDR 前都会重发一遍 SPS/PPS，
+               内容没变就不能重建（否则每秒重建几十次，画面会抖）。
+               判据：参数集字节有没有真的变。 */
+            const sig = liveConfig.codec + '|' + liveSps.length + '|' + livePps.length
+                      + '|' + Array.from(liveSps).slice(0, 8).join(',')
+                      + '|' + Array.from(livePps).slice(0, 8).join(',');
+            if (liveDecoder && sig === liveSig){
+              // 参数集没变，继续用当前解码器
+            } else {
+              if (liveDecoder){ try { liveDecoder.close(); } catch(_){} liveDecoder = null; }
+              liveSawKey = false;
+              liveSig = sig;
+              try { initLiveDecoder({ ...liveConfig }); }
+              catch(e){ setHint('解码器初始化失败：' + e.message); liveRunning = false; break; }
+            }
+          }
+        }
+        if (!liveDecoder) continue;
+
+        if (nalType === 5) liveSawKey = true;
+        if (!liveSawKey) continue;      // 没等到关键帧，先不送
+
+        /* 没给 description 时解码器按 Annex-B 解析，所以每帧都要自带起始码；
+           关键帧额外前置 SPS+PPS，否则中途接入一定花屏/报错。 */
+        const parts = [];
+        if (nalType === 5 && liveSps && livePps) parts.push(liveSps, livePps);
+        parts.push(payload);
+
+        let len = 0;
+        for (const p of parts) len += 4 + p.length;
+        const data = new Uint8Array(len);
+        let off = 0;
+        for (const p of parts){
+          data[off] = 0; data[off+1] = 0; data[off+2] = 0; data[off+3] = 1;
+          data.set(p, off + 4);
+          off += 4 + p.length;
+        }
+
+        try{
+          liveDecoder.decode(new EncodedVideoChunk({
+            type: (nalType === 5) ? 'key' : 'delta',
+            timestamp: Math.round(performance.now() * 1000),
+            data,
+          }));
+        }catch(e){
+          // 解码队列满了就丢掉这一帧，不阻塞流
+        }
+      }
+
+      // 丢掉已消费的部分
+      liveBuf = liveBuf.slice(consumeTo);
+
+      // 解码队列积压时主动等待，防止内存上涨
+      if (liveDecoder && liveDecoder.decodeQueueSize > 12) {
+        await new Promise(r => setTimeout(r, 8));
+      }
+    }
+  }catch(e){
+    if (e.name !== 'AbortError') setHint('实时流中断：' + e.message);
+  }
+
+  liveRunning = false;
+  if (liveDecoder){ try { liveDecoder.close(); } catch(_){} liveDecoder = null; }
+  return true;
+}
+
+
+async function doShot(){
+  if (busy) return;
+  busy = true;
+  $('btnShot').disabled = true;
+  setHint('正在截图…');
+  try{
+    const r = await api.shot(mono);
+    if (r.ok){
+      setHint(`已保存 ${r.name}`);
+      await refreshFiles();
+      highlight(r.name);
+    } else setHint('截图失败：' + (r.error || '未知'));
+  }catch(e){ setHint('截图请求失败'); }
+  busy = false;
+  $('btnShot').disabled = false;
+}
+
+async function toggleRec(){
+  if (busy) return;
+  busy = true; $('btnRec').disabled = true;
+  try{
+    if (!recording){
+      setHint('正在启动录制…');
+      const r = await api.recStart();
+      if (r.ok){
+        recMode = r.mode || '';
+        recording = true; recStartedAt = Date.now();
+        if (r.mode === 'browser'){
+          stopPreview(); // 停掉普通预览，避免两路抢请求
+          if (!startBrowserRecord(r.ts)) { recording = false; }
+          else setHint('录制中（浏览器端 WebM）');
+        } else {
+          setHint('录制中（设备端 screenrecord）');
+        }
+      }
+      else setHint('录制启动失败：' + (r.error||'未知'));
+    } else {
+      setHint('正在收尾…');
+      await api.recStop();
+      if (recMode === 'browser'){
+        await stopBrowserRecord();
+      } else {
+        setHint('录制已结束，正在拉回电脑…');
+        setTimeout(refreshFiles, 2500);
+      }
+      recording = false;
+      if ($('autopreview').checked) startPreview();
+    }
+  }catch(e){ setHint('录制请求失败'); }
+  busy = false; $('btnRec').disabled = false;
+  pollStatus();
+}
+
+function fmtSize(b){
+  if (b > 1048576) return (b/1048576).toFixed(2) + ' MB';
+  if (b > 1024) return Math.round(b/1024) + ' KB';
+  return b + ' B';
+}
+function fmtTime(ms){
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+async function refreshFiles(){
+  try{
+    const r = await api.files();
+    const box = $('files');
+    if (!r.files || !r.files.length){
+      box.innerHTML = '<div style="padding:20px 14px;font-size:11px;color:var(--muted);text-align:center">还没有文件<br>点左侧「截图」或「开始录制」</div>';
+      return;
+    }
+    box.innerHTML = r.files.map(f => {
+      const isPng = f.kind === 'png';
+      const src = '/captures/' + encodeURI(f.rel);
+      const thumb = isPng
+        ? `<img class="thumb" src="${src}" loading="lazy" alt="">`
+        : `<div class="thumb ph">${f.kind === 'webm' ? 'WEBM' : 'MP4'}</div>`;
+      return `<div class="file" data-name="${f.name}" data-rel="${f.rel}" data-kind="${f.kind}">
+        ${thumb}
+        <div class="fmeta"><div class="fname">${f.name}</div><div class="fsize">${fmtSize(f.size)} · ${fmtTime(f.mtime)}</div></div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('.file').forEach(el => {
+      el.onclick = () => {
+        box.querySelectorAll('.file').forEach(x => x.classList.remove('active'));
+        el.classList.add('active');
+        if (el.dataset.kind === 'png'){
+          stopPreview();
+          $('autopreview').checked = false;
+          preview.src = '/captures/' + encodeURI(el.dataset.rel);
+          preview.style.display = 'block';
+          ph.style.display = 'none';
+          setHint('查看历史截图 · 勾回「预览自动抓帧」回到实时');
+        } else {
+          playVideo(el.dataset.rel, el.dataset.name);
+        }
+      };
+    });
+  }catch(e){}
+}
+function highlight(name){
+  document.querySelectorAll('.file').forEach(el => {
+    el.classList.toggle('active', el.dataset.name === name);
+  });
+}
+
+/* ---------- 播放录像 ---------- */
+let videoEl = null;
+function playVideo(rel, name){
+  stopPreview();
+  $('autopreview').checked = false;
+  const stage = $('stage');
+  if (videoEl) videoEl.remove();
+  const old = stage.querySelector('img#preview');
+  if (old) old.style.display = 'none';
+  videoEl = document.createElement('video');
+  videoEl.src = '/captures/' + encodeURI(rel);
+  videoEl.controls = true;
+  videoEl.autoplay = true;
+  videoEl.style.cssText = 'max-width:100%;max-height:100%;display:block;background:#000';
+  stage.appendChild(videoEl);
+  ph.style.display = 'none';
+  setHint('播放 ' + name + ' · 勾回「预览自动抓帧」回到实时');
+}
+function clearVideo(){
+  if (videoEl){ videoEl.pause(); videoEl.remove(); videoEl = null; }
+}
+
+async function pollStatus(){
+  try{ applyStatus(await api.status()); }catch(e){}
+}
+async function doConnect(){
+  setHint('正在连接…');
+  try{
+    const r = await api.connect();
+    await pollStatus();
+    if (r.ok){ setHint('已连接'); startPreview(); }
+    else setHint(r.error || '未发现设备');
+  }catch(e){ setHint('连接失败'); }
+}
+
+$('btnShot').onclick = doShot;
+$('btnRec').onclick = toggleRec;
+$('btnConnect').onclick = doConnect;
+$('btnRefresh').onclick = () => { refreshFiles(); pollStatus(); };
+$('btnFolder').onclick = () => api.folder();
+$('btnMono').onclick = () => {
+  mono = !mono;
+  $('btnMono').classList.toggle('primary', mono);
+  $('btnMono').textContent = mono ? '单绿校色 · 开' : '单绿校色';
+  setHint(mono ? '按亮度转成真单绿，用于对照眼镜里看到的效果' : '保留帧缓冲原始像素');
+};
+$('autopreview').onchange = (e) => {
+  if (e.target.checked) startPreview(); else stopPreview();
+  if (e.target.checked) pinToLive();
+};
+function pinToLive(){
+  clearVideo();
+  preview.src = '/api/frame?mono=' + (mono?1:0);
+  preview.style.display = 'block';
+  ph.style.display = 'none';
+  document.querySelectorAll('.file').forEach(x => x.classList.remove('active'));
+  setHint('实时画面');
+}
+
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || (tag === 'INPUT' && e.target.type !== 'checkbox')) return;
+  if (e.key === 's' || e.key === 'S') { e.preventDefault(); doShot(); }
+  if (e.key === 'r' || e.key === 'R') { e.preventDefault(); toggleRec(); }
+});
+
+(async function init(){
+  await pollStatus();
+  const s = await api.status().catch(()=>null);
+  if (s && s.connected){
+    // 能硬解就走实时流（60fps），否则退回截屏轮询（2.5fps）
+    if (hasWebCodecs() && !s.live?.mock) {
+      const ok = await startLive();
+      if (!ok) startPreview();
+    } else {
+      startPreview();
+    }
+  }
+  refreshFiles();
+  setInterval(pollStatus, 1500);
+  setInterval(() => { if (recording) pollStatus(); }, 1000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+{
+  "name": "rokid-screen-capture",
+  "version": "1.0.0",
+  "description": "Rokid Glasses 画面采集台 - USB 直连实时预览 / 截图 / 录制",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "pkg server.js --target node18-win-x64 --output dist/RokidCapture.exe"
+  },
+  "pkg": {
+    "assets": [
+      "public/**/*",
+      "bin/**/*"
+    ],
+    "outputPath": "dist"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}
