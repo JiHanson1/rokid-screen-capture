@@ -76,7 +76,7 @@
 
 服务端只做透传，一个字节都不解析编码内容，所以延迟极低、CPU 占用极小。
 
-### 三个必须踩的坑
+### 四个必须踩的坑
 
 代码里都留了注释，这里列出来免得别人重复踩：
 
@@ -97,6 +97,14 @@
 `settings get system screen_off_timeout` 返回 `20000`。一休眠，`screenrecord` 立刻只吐 SPS/PPS 不吐帧——表现就是「流断了」，但进程还活着，特别容易误判。
 
 解法：有人在看流时 `svc power stayon true`，没人看了还原原值。
+
+**4. pkg 的 exe 自重启必须把 argv[1] 带回去**
+
+隐藏黑窗口的做法是「用 `detached` 重新拉起自己一份，然后父进程退出」。但 pkg 打的 exe 不是「exe 就是程序」，而是「exe 里挂着快照，bootloader 按 `argv[1]` 找入口脚本」。
+
+所以 `spawn(process.execPath, [])` 传空参数，`argv[1]` 就是 `undefined`，bootloader 在 `_resolveFilename` 里对 undefined 调 `startsWith`，直接抛 `TypeError` 然后 `code=1` 静默退出——用户看到的就是「双击了，没反应」。
+
+正确做法是把 `process.argv.slice(1)` 原样传回去（也就是 `C:\snapshot\...\server.js`）。这个 bug 只在「exe 自己拉自己」时出现，用 `node` 去 spawn 同一个 exe 完全正常，所以极难定位；建议始终把子进程的 stdout/stderr 落到文件里。
 
 ---
 

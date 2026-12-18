@@ -15,4 +15,10 @@ desktop.ini
 .DS_Store
 
 # 分发包（在 Releases 里发，不进仓库）
-dist/*.zip
+*.zip
+
+# dist 里只放 exe，构建产物
+dist/logs/
+
+# exe 走 Releases，仓库只留源码
+dist/*.exe

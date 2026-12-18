@@ -1,6 +1,6 @@
 {
   "name": "rokid-screen-capture",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "description": "Rokid Glasses 画面采集台 - USB 直连实时预览 / 截图 / 录制",
   "main": "server.js",
   "scripts": {

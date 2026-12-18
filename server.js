@@ -33,14 +33,30 @@ const LOG_FILE = path.join(LOG_DIR, '运行日志.txt');
 if (IS_PKG) {
   try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (_) {}
 }
-/* 把 stdout/stderr 全部接到日志文件，隐藏窗口后 console.log 也不会报 EPIPE */
+/* 把 stdout/stderr 全部接到日志文件，隐藏窗口后 console.log 也不会报 EPIPE。
+ * 注意：必须保持 Writable.write(chunk, encoding, callback) 的完整签名。
+ * 之前写成 `(...a) => s.write(a.join(' '))` 直接吃掉了 callback，
+ * Node 内部 writeOrBuffer 的状态机就乱了 —— 现象是日志文件里喷出
+ * 一大段 node internals 源码（`const stream = streamSymbol === kUseStdout ? ...`），
+ * 而且隐藏实例的启动判定被搅乱，报「未能在 4 秒内启动」。
+ */
 function attachLogFile() {
   if (!IS_PKG) return;
   try {
     const s = fs.createWriteStream(LOG_FILE, { flags: 'a' });
-    const w = (...a) => { try { s.write(a.join(' ') + '\r\n'); } catch (_) {} };
-    process.stdout.write = w;
-    process.stderr.write = w;
+    s.on('error', () => {});
+    const wrap = () => function (chunk, enc, cb) {
+      try {
+        const str = typeof chunk === 'string' ? chunk
+          : (Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+        s.write(str);
+      } catch (_) {}
+      if (typeof enc === 'function') cb = enc;
+      if (typeof cb === 'function') process.nextTick(cb);
+      return true;
+    };
+    process.stdout.write = wrap();
+    process.stderr.write = wrap();
   } catch (_) {}
 }
 attachLogFile();
@@ -231,15 +247,16 @@ function log(msg, level = 'info') {
   const line = { t: Date.now(), level, msg };
   state.logs.push(line);
   if (state.logs.length > 200) state.logs.shift();
-  console.log(`[${level}] ${msg}`);
-  // 黑窗口隐藏后，日志只在这里能查到，出问题让人翻文件比猜强
-  if (LOG_FILE) {
-    try {
-      const d = new Date();
-      const p2 = (n) => String(n).padStart(2, '0');
-      const ts = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
-      fs.appendFileSync(LOG_FILE, `${ts} [${level}] ${msg}\r\n`, 'utf8');
-    } catch (_) {}
+  /* 打时间戳后交给 console.log。
+   * 不要把内容再 appendFileSync 一次 —— attachLogFile() 已经把 stdout 接到
+   * 同一个日志文件了，两边都写会让每行日志在文件里出现两遍。
+   * 源码模式（非 pkg）没有 attachLogFile，这时才需要手动写文件。 */
+  const d = new Date();
+  const p2 = (n) => String(n).padStart(2, '0');
+  const ts = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+  console.log(`${ts} [${level}] ${msg}` + (IS_PKG ? '' : ''));
+  if (!IS_PKG && LOG_FILE) {
+    try { fs.appendFileSync(LOG_FILE, `${ts} [${level}] ${msg}\r\n`, 'utf8'); } catch (_) {}
   }
 }
 
@@ -520,8 +537,13 @@ function startLive() {
   live.head = null;
   live.headBuf = null;
   live.headDone = false;
-  keepAwakeOn_();
-  log('实时流启动（screenrecord H.264 → WebCodecs）');
+  /* 常亮必须 await。以前这里是「不 await 直接往下走」，screenrecord 与三条
+     settings/svc/input 的 adb shell 会话在同一个 adb server 上并发起跑，
+     眼镜端 exec-out 会被顶掉，本地立刻拿到 code=5、0 字节、stderr 空，
+     然后 cleanup→重启→再被顶掉，形成「画面永远 0 帧」的死循环。
+     而单独手动跑 screenrecord 完全正常，所以特别难查。 */
+  Promise.resolve(keepAwakeOn_()).catch(() => {});
+  log('实时流启动（screenrecord H.264 → WebCodecs） args=' + JSON.stringify(adbArgs(args)));
 
   p.stdout.on('data', (chunk) => {
     live.bytes += chunk.length;
@@ -541,18 +563,41 @@ function startLive() {
        这样对浏览器来说是一段连续不断的流。 */
     const viewers = live.clients.size;
     if (why !== 'stop' && wantLive && viewers > 0) {
+      /* 重启要有退避。曾经这里固定 350ms 就重启，一旦设备端编码器进入
+         「起即退」状态（电量低、MediaCodec 被占、屏幕真的黑了），
+         就会变成每 350ms 起一次设备的编码器，把设备负载顶到天上，
+         越重启越起不来。现在连续失败时按 0.5s→1s→2s→4s→8s 退避，
+         只要成功活过 3 秒就清零重来。 */
+      const dur = Date.now() - live.startedAt;
+      if (dur > 3000) live.fails = 0; else live.fails = (live.fails || 0) + 1;
+      const wait = Math.min(500 * Math.pow(2, Math.max(0, live.fails - 1)), 8000);
       live.restarts = (live.restarts || 0) + 1;
-      log(`实时流编码器退出（${why}），${viewers} 个观看端保持连接，350ms 后重启`);
-      setTimeout(() => { if (wantLive && live.clients.size > 0 && !live.proc) startLive(); }, 350);
+      log(`实时流编码器退出（${why}），${viewers} 个观看端保持连接，${wait}ms 后重启`
+        + (live.fails > 1 ? `（连续第 ${live.fails} 次失败，已退避）` : ''));
+      setTimeout(() => { if (wantLive && live.clients.size > 0 && !live.proc) startLive(); }, wait);
     } else {
       for (const c of live.clients) { try { c.end(); } catch (_) {} }
       live.clients.clear();
       keepAwakeOff_();
     }
   };
-  p.stderr.on('data', (d) => { const s = d.toString().trim(); if (s) live.error = s.slice(0, 200); });
-  p.on('error', (e) => cleanup(String(e)));
-  p.on('close', () => cleanup(live.clients.size ? 'ended' : 'idle'));
+  /* stderr 必须攒起来，不能只留最后一行——screenrecord 的错误往往是多行，
+     最后一行的 "Unable to open display" 之类看不出根因。 */
+  let errBuf = '';
+  p.stderr.on('data', (d) => {
+    errBuf += d.toString();
+    if (errBuf.length > 4000) errBuf = errBuf.slice(-4000);
+    const s = d.toString().trim();
+    if (s) live.error = s.slice(0, 200);
+  });
+  p.on('error', (e) => cleanup('spawn-error: ' + e.message));
+  p.on('close', (code, signal) => {
+    const dur = ((Date.now() - live.startedAt) / 1000).toFixed(1);
+    const tail = errBuf.trim().replace(/\s+/g, ' ').slice(-300);
+    log(`编码器进程结束 code=${code} signal=${signal || '-'} 持续=${dur}s 收到=${live.bytes}B`
+      + (tail ? ` stderr=${tail}` : ' stderr=(空)'));
+    cleanup(live.clients.size ? 'ended' : 'idle');
+  });
   return true;
 }
 
@@ -561,6 +606,8 @@ function stopLive() {
   const p = live.proc;
   live.proc = null;
   live.running = false;
+  live.fails = 0;          // 下次重新开始时退避计数归零
+  live.restarts = 0;
   if (p) { try { p.kill(); } catch (_) {} }
   for (const c of live.clients) { try { c.end(); } catch (_) {} }
   live.clients.clear();
@@ -990,23 +1037,126 @@ function onListening() {
  * 日志已经重定向到 logs\运行日志.txt，黑窗口本来的作用由它接管。
  * 想保留窗口调试：设 RK_SHOW_CONSOLE=1。
  */
+/* 父进程 spawn 出隐藏实例后，必须确认它真的起来了才允许自己退出。
+ * 之前直接 child.unref() 然后 return true，父进程立刻走完事件循环退出，
+ * 结果在部分环境下（尤其是被别的进程当成子进程拉起的场景）隐藏实例
+ * 会跟着一起被清理掉 —— 用户双击后什么反应都没有，这问题很隐蔽。
+ * 现在改成轮询等端口，起来了才退出，没起来就自己接管（黑窗口留着但至少能用）。 */
+let relaunching = false;
+
+/* 自重启时要带什么参数？
+ * pkg 打的 exe 不是「exe = 程序」，而是「exe 里挂着一个快照，bootloader 按
+ * argv[1] 去找入口脚本」。如果 argv[1] 缺失，bootloader 会在
+ * Module._resolveFilename 里对 undefined 调 startsWith，直接抛
+ *   TypeError: String.prototype.startsWith called on null or undefined
+ * 然后 code=1 静默退出 —— 这就是「双击后黑窗口一闪或者干脆没反应」的真凶。
+ * 所以必须把当前进程的 argv[1]（也就是 C:\snapshot\...\server.js）原样带回去。
+ * 源码模式（node server.js）同理，argv[1] 就是 server.js 的路径。 */
+function childArgs() {
+  const a = process.argv.slice(1).filter((x) => typeof x === 'string' && x.length);
+  if (!a.length && process.pkg && process.pkg.entrypoint) a.push(process.pkg.entrypoint);
+  return a;
+}
+
 function relaunchHidden() {
   if (!IS_PKG || process.platform !== 'win32') return false;
   if (process.env.RK_HIDDEN === '1') return false;       // 已经是隐藏实例
   if (process.env.RK_SHOW_CONSOLE === '1') return false; // 用户要窗口
+  if (relaunching) return false;
+
+  let child;
   try {
-    const child = spawn(process.execPath, [], {
+    /* 环境要**干净地重建**，不能 {...process.env} 一把糊过去。
+     * pkg 的 exe 内部会给环境塞一批自己的变量（PKG_*、以及 Node 侧的
+     * NODE_OPTIONS / __COMPAT_LAYER 等）。原样继承给子进程后，子进程的
+     * pkg bootloader 会按「我是别人的子进程」来初始化，直接 code=1 退出，
+     * 而且一个字都不打印。外部用 node 去 spawn 同一个 exe 就完全正常 ——
+     * 因为那时候没有这些变量。这就是为什么这个 bug 只在「exe 自己拉自己」
+     * 时才出现，特别难查。 */
+    const cleanEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (/^(PKG_|_MEIPASS|NODE_OPTIONS$)/i.test(k)) continue;
+      cleanEnv[k] = v;
+    }
+    cleanEnv.RK_HIDDEN = '1';
+    /* 子进程的输出不能丢。stdio:'ignore' 时它 code=1 退出会一点线索都不留，
+     * 所以把 stdout/stderr 落到 logs\隐藏实例.txt，排查时能直接看到它为什么死。 */
+    let fd = 'ignore';
+    try {
+      fd = fs.openSync(path.join(LOG_DIR, '隐藏实例.txt'), 'a');
+    } catch (_) { fd = 'ignore'; }
+    child = spawn(process.execPath, childArgs(), {
       detached: true,
       windowsHide: true,
-      stdio: 'ignore',
-      env: { ...process.env, RK_HIDDEN: '1' },
+      stdio: ['ignore', fd, fd],
+      env: cleanEnv,
       cwd: ROOT,
     });
+    if (typeof fd === 'number') { try { fs.closeSync(fd); } catch (_) {} }
     child.unref();
-    return true;
-  } catch (_) {
-    return false;
+  } catch (e) {
+    console.error('  隐藏启动失败：' + e.message);
+    return false;                                        // 自己接管
   }
+
+  relaunching = true;
+
+  /* 等最多 6 秒，看隐藏实例有没有把端口监听起来。
+   * 三个细节，都是踩过的坑：
+   * 1) 浏览器由**子进程**在 onListening 里打开。父进程这里不能再开一次，
+   *    否则双击一次会弹出两个标签页。
+   * 2) 子进程可能因为端口被占而回退到 PORT+1，所以扫一段端口区间。
+   * 3) 探测必须**并行**且超时短。之前是 for 循环串行 probeSelf，每个 900ms
+   *    超时，21 个端口最坏要 19 秒，而 deadline 只有 4 秒 —— 于是子进程明明
+   *    早就正常监听了，父进程还在那儿一个个慢慢探，探到超时就报
+   *    「隐藏实例未能在 4 秒内启动」，然后父进程也去 listen、抢同一台眼镜。
+   *    这个假警报的来源纯粹是自己的探测策略，跟子进程无关。 */
+  const deadline = Date.now() + 6000;
+  const probePort = (port) => new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/status', timeout: 400 }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        try { resolve(JSON.parse(body).outRoot !== undefined ? port : 0); } catch (_) { resolve(0); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(0); });
+    req.on('error', () => resolve(0));
+  });
+  let childGone = false;
+  let childWhy = '';
+  child.on('exit', (code, sig) => { childGone = true; childWhy = `code=${code} sig=${sig}`; });
+  child.on('error', (e) => { childGone = true; childWhy = 'error=' + e.message; });
+  log(`已拉起隐藏实例 pid=${child.pid}（等待其监听起来）`);
+
+  const check = async () => {
+    // 子进程自己都退了，就别等了
+    if (childGone) {
+      log(`隐藏实例启动即退出（${childWhy}），本次改用当前窗口运行`, 'warn');
+      relaunching = false;
+      listenWithFallback();
+      return;
+    }
+    const ports = [];
+    for (let i = 0; i <= 20; i++) ports.push(PORT + i);
+    const hits = await Promise.all(ports.map(probePort));
+    const hit = hits.find((x) => x);
+    if (hit) {
+      console.log(`  已在后台运行 → http://127.0.0.1:${hit}`);
+      setTimeout(() => process.exit(0), 300);
+      return;
+    }
+    if (Date.now() > deadline) {
+      // 子进程没起来，父进程自己接管，别让用户面对"双击没反应"
+      console.error('  隐藏实例未能在 6 秒内启动，本次改用当前窗口运行。');
+      relaunching = false;
+      listenWithFallback();
+      return;
+    }
+    setTimeout(check, 200);
+  };
+  setTimeout(check, 400);
+  return true;                                           // 已交给异步流程，别走 listenWithFallback
 }
 
 /* 判断某个端口上跑的是不是我们自己（重复双击时不要开第二份） */
