@@ -309,12 +309,31 @@ async function detectDevice() {
 }
 
 /**
+ * 帧指纹：尺寸 + 格式 + 采样像素的 FNV-1a 哈希。
+ * 用来判断两个 displayId 是不是同一块物理屏 —— 不同 id 抓到完全一样的
+ * 尺寸、格式和内容，实际就是同一层。
+ * 不想为这点小事 require('crypto')，手搓一个 FNV-1a 足够。
+ */
+function frameSignature(p) {
+  const px = p.w * p.h;
+  const stride = Math.max(1, Math.floor(px / 512));  // 最多采 512 个点，够区分
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < px; i += stride) {
+    const o = i * 4;
+    h = (h ^ p.rgba[o]) >>> 0;      h = Math.imul(h, 16777619) >>> 0;
+    h = (h ^ p.rgba[o + 1]) >>> 0;  h = Math.imul(h, 16777619) >>> 0;
+    h = (h ^ p.rgba[o + 2]) >>> 0;  h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${p.w}x${p.h}|${p.format}|${h.toString(16)}`;
+}
+
+/**
  * 列出设备上所有 display，逐个抓一帧看有没有内容。
  * wm size / dumpsys display 在部分固件上不可靠，所以以「能不能抓到非空像素」为准。
  */
 async function probeDisplays(serial) {
   const found = [];
-  // 候选 displayId：0 是主屏，1-4 覆盖常见的副屏/HUD 层
+  // 候选 displayId：null = 不带 -d（等同主屏），0-3 覆盖显式主屏与常见的副屏/HUD 层
   const ids = [null, 0, 1, 2, 3];
   for (const id of ids) {
     const args = ['-s', serial, 'exec-out', 'screencap'];
@@ -331,12 +350,20 @@ async function probeDisplays(serial) {
     for (let i = 0; i < p.rgba.length; i += step) {
       if (p.rgba[i] + p.rgba[i + 1] + p.rgba[i + 2] > 24) lit++;
     }
+    // 帧指纹去重：这台眼镜上 `不带 -d` 和 `-d 0` 抓到的是同一块屏，
+    // 但一个 key 是 'main'、一个是 0，光比 key 拦不住，会多出一个重复按钮
+    // （界面上就是「主屏」和「d0」两个，尺寸还一样）。
+    // 尺寸+格式+像素采样全一致就认定是同一层，后到的那个丢掉。
+    // ids 里 null 排在 0 前面，所以留下的总是「主屏」这一条。
+    const sig = frameSignature(p);
+    if (found.some((f) => f.sig === sig)) continue;
     found.push({
       key,
       id: id === null ? -1 : id,
       w: p.w, h: p.h,
       format: p.format,
       lit,
+      sig,
       // 采样点数很少、亮像素占比高 = 这层真有 UI
       score: lit,
     });
