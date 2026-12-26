@@ -24,7 +24,16 @@
 
 ## 下载
 
-不想编译的话，直接去 [Releases](https://github.com/JiHanson1/rokid-screen-capture/releases) 下 `win64.zip`，解压双击 `RokidCapture.exe`。
+不想编译的话，直接去 [Releases](https://github.com/JiHanson1/rokid-screen-capture/releases) 下载。**两个版本功能完全一样**，只是外壳不同：
+
+| 版本 | 包大小 | 特点 |
+|---|---|---|
+| **桌面版** | 116 MB | **推荐**。解压双击就有独立窗口，有自己的图标和任务栏 |
+| **浏览器版** | 18 MB | 省流量。界面在你系统浏览器里打开 |
+
+两个都是**免安装便携版** —— 解压即用，不写注册表、不需要管理员权限，删的时候直接删文件夹就行。
+
+> 差的 98 MB 是 Chromium 引擎（桌面版那个 215 MB 的 exe）。本项目自己写的代码只有 0.1 MB，占桌面版体积的 **0.04%**。想了解更多，看 [为什么这么大](#为什么桌面版这么大)。
 
 ---
 
@@ -141,6 +150,30 @@ GPU 合成、零 JS 开销，来回开关也不会因二次转换而越来越暗
 右键菜单的入场动画写成 `opacity: 0 → 1`，在前台看很正常。但在**后台/非活动标签页里浏览器会节流 CSS 动画、根本不推进**，菜单就永远停在 `opacity: 0`——DOM 在、`getBoundingClientRect()` 有值、能取到所有按钮，就是肉眼看不见，极难排查。
 
 解法：入场动画只用 `transform` 位移，不用透明度。最坏情况也只是位置差几像素，不会整块消失。
+
+---
+
+## 为什么桌面版这么大
+
+解压后 260 MB，看着吓人，但拆开看就很清楚：
+
+| 项目 | 体积 | 谁写的 |
+|---|---|---|
+| `RokidCapture.exe` | **215 MB** | Electron 引擎本体（Chromium + V8 + Node） |
+| `icudtl.dat` | 10.4 MB | Unicode 字符表 |
+| `libGLESv2.dll` | 7.7 MB | 图形渲染 |
+| `resources.pak` | 6.9 MB | Chromium 自带界面资源 |
+| 其他运行时 | 12.9 MB | ffmpeg / d3dcompiler / vulkan 等 |
+| `adb.exe` | 6.6 MB | 随包带，让你不用装 SDK |
+| **本项目代码（3884 行）** | **0.1 MB** | 占比 **0.04%** |
+
+自写代码只占万分之四，剩下全是运行时。这是 Electron 路线的固定成本，VSCode、Discord、Slack 都是同一个原因，不是这个项目写臃肿了。
+
+**所以给了两个版本**：不在乎体积就用桌面版（体验好）；只想省流量就用浏览器版（18 MB，界面在系统浏览器里开）。
+
+已经能删的都删了：`LICENSES.chromium.html`（20 MB 许可证全文）、`vk_swiftshader`（软件渲染兜底）、多余语言包（只留中英四种）。剩下那 215 MB 的 exe 是引擎本体，砍不动。
+
+想再小就得换技术路线：Tauri（Rust + 系统 WebView2）能到 ~8 MB，但要重写外壳，且依赖系统装有 WebView2。
 
 ---
 

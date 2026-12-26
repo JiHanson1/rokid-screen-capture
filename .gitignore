@@ -29,6 +29,11 @@ _estage/
 dist_new/
 dist_tmp/
 
-# 一次性探针脚本（本地排障用，不属于产品代码）
+# 发布打包暂存目录
+_rel/
+_web/
+
+# 一次性探针脚本 / 临时笔记（本地排障用，不属于产品代码）
 _probe_*.js
 _probe_*.py
+_notes_*.md
