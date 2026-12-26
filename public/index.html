@@ -28,8 +28,22 @@
   .dot.err{background:var(--red)}
   .sep{width:1px;height:11px;background:var(--line)}
   .stage{flex:1;display:flex;align-items:center;justify-content:center;background:#050b07;border:1px solid var(--line);border-radius:12px;position:relative;overflow:hidden;min-height:0}
-  .stage img{max-width:100%;max-height:100%;image-rendering:pixelated;display:block}
-  .stage canvas{max-width:100%;max-height:100%;display:block}
+  /* 关键修复（2026-12-26）：img 和 canvas 必须叠在同一个位置。
+   *
+   * 以前两者是 flex 子项，各自 480px 宽。实时流跑着跑着，
+   * 某个瞬间 img 又被 display:block 了一次（升级/降级/看门狗兜底都会碰它们），
+   * 于是 480 + 480 并排塞进 745px 的舞台，flex 居中就被顶偏整整半幅（240px）。
+   * 用户看到的就是「画面左右抖一下」——而且只在软件里抖，
+   * 因为 66ms 的错位在 30fps 录屏里只落到 1~2 帧，回看根本看不出来。
+   *
+   * 改成绝对定位后，两个元素永远中心重合：就算同时显示也只是互相覆盖，
+   * 不可能再把对方挤开。互斥逻辑还在，这只是最后一道保险。 */
+  .stage img{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:100%;max-height:100%;image-rendering:pixelated;display:block}
+  .stage canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:100%;max-height:100%;display:block}
+  /* 单绿校色：滤镜定义见 <body> 顶部的 #monoGreen（和后端 toGreen 同一套系数）。
+     只在 .mono 时挂上去，关掉立刻回原始像素，不做任何二次处理。 */
+  .stage canvas.mono{filter:url(#monoGreen)}
+  .stage img.mono{filter:url(#monoGreen)}
   .stage .placeholder{position:absolute;text-align:center;color:var(--muted);font-size:12px;line-height:2;padding:24px}
   .badge{position:absolute;top:10px;right:12px;font-size:11px;color:var(--green);background:rgba(7,16,11,.8);border:1px solid var(--line);border-radius:5px;padding:2px 8px;font-variant-numeric:tabular-nums}
   .badge.rec{color:var(--red);border-color:rgba(255,90,90,.4)}
@@ -38,12 +52,31 @@
   .hint{font-size:11px;color:var(--muted)}
   /* 右侧 */
   .right{width:330px;flex:none;border-left:1px solid var(--line);display:flex;flex-direction:column;background:var(--panel);min-height:0}
-  .card{padding:12px 14px;border-bottom:1px solid var(--line)}
+  /* ── 右栏高度分配原则（血泪）─────────────────────────────
+     右栏是 flex 列。所有块加起来一旦超过窗口高度，flex 就会把
+     「文件名列表」「日志」压成 0 高 —— 表现就是截图/录制列表凭空消失，
+     只剩上面几张卡片。所以：
+       ① 头两张信息卡 flex:none（内容固定高度，不许压）
+       ② 智能体卡片默认折叠，只占一行；展开才拿独立高度
+       ③ 文件列表 flex:1 1 auto + min-height 保底，永远留得下两三行
+       ④ 整栏 overflow-y:auto 兜底，怎么都不至于"看不见"
+  */
+  /* overflow:hidden 是必须的：拖矮之后如果内容不裁剪，它会直接溢出
+     压到下面那块上面（用户截图里「打开目录/刷新列表」叠在「显示层」上的样子）。
+     另外拖动时下限用内容自然高度兜住，从源头不让拖到装不下。 */
+  .card{padding:12px 14px;border-bottom:1px solid var(--line);flex:none;overflow:hidden}
+  .card#cardDev,.card#cardOut{overflow-y:auto}
+  .card#cardAg{flex:0 0 auto}
+  /* 展开时限高。不设上限的话，展开后它自己会一路撑到把
+     文件列表和日志再次挤成 0 高 —— 就是用户说的"预览被压缩看不到"。 */
+  .card#cardAg.open{flex:0 0 auto;display:flex;flex-direction:column;overflow:hidden}
+  .card#cardAg.open .agents{max-height:190px;overflow-y:auto;min-height:0}
   .card h3{margin:0 0 8px;font-size:11px;font-weight:500;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
   .kv{display:flex;justify-content:space-between;font-size:12px;padding:2px 0}
   .kv span:last-child{color:var(--text);font-variant-numeric:tabular-nums;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .kv span:first-child{color:var(--muted)}
-  .files{flex:1;overflow-y:auto;min-height:0}
+  /* 文件列表永远保底能看见两三条，别被上面的卡片挤没 */
+  .files{flex:1 1 auto;overflow-y:auto;min-height:110px}
   .file{display:flex;align-items:center;gap:9px;padding:7px 14px;border-bottom:1px solid rgba(22,48,31,.5);cursor:pointer}
   .file:hover{background:rgba(57,255,136,.05)}
   .file.active{background:rgba(57,255,136,.09)}
@@ -52,7 +85,30 @@
   .fmeta{min-width:0;flex:1}
   .fname{font-size:11px;font-family:ui-monospace,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .fsize{font-size:10px;color:var(--muted)}
-  .logs{height:130px;flex:none;border-top:1px solid var(--line);overflow-y:auto;padding:8px 14px;font-size:10.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);background:#050b07}
+  /* ---------- 文件右键菜单 ---------- */
+  /* 入场动画只用位移，不用 opacity。
+     踩坑：原来写的是 opacity:0 → 1，看着挺好，但在后台/非活动标签页里
+     CSS 动画会被浏览器节流、根本不推进，菜单就永远停在 opacity:0 ——
+     DOM 在、getBoundingClientRect 有值、能取到按钮，就是肉眼看不见。
+     改成纯 transform，最坏情况也只是位置差 3px，不会整块消失。 */
+  .ctxmenu{position:fixed;z-index:9999;min-width:168px;padding:5px;border-radius:8px;
+           background:#0b1710;border:1px solid var(--line);
+           box-shadow:0 8px 26px rgba(0,0,0,.55);font-size:12px;
+           animation:ctxIn .09s ease-out}
+  @keyframes ctxIn{from{transform:translateY(-3px) scale(.99)}to{transform:none}}
+  .ctxmenu button{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;
+                  background:none;border:0;border-radius:5px;color:var(--text);
+                  font:inherit;font-size:12px;text-align:left;cursor:pointer}
+  .ctxmenu button:hover{background:rgba(57,255,136,.12);color:var(--green)}
+  .ctxmenu button.danger{color:#ff7a7a}
+  .ctxmenu button.danger:hover{background:rgba(255,90,90,.14);color:#ff9a9a}
+  .ctxmenu .ico{width:14px;text-align:center;opacity:.85;font-size:12px}
+  .ctxmenu .sep{height:1px;margin:4px 6px;background:var(--line)}
+  .ctxmenu .fname-ctx{padding:5px 10px 7px;font-size:10px;color:var(--muted);
+                      font-family:ui-monospace,Consolas,monospace;
+                      white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+  .file.dbltopened{outline:1px solid var(--green);outline-offset:-1px}
+  .logs{height:92px;flex:none;border-top:1px solid var(--line);overflow-y:auto;padding:8px 14px;font-size:10.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);background:#050b07}
   .logs div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
   .logs .error{color:var(--red)} .logs .warn{color:var(--amber)}
   .row{display:flex;gap:8px}
@@ -61,9 +117,71 @@
   ::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
   .sw{display:flex;align-items:center;justify-content:space-between;font-size:12px;padding:4px 0}
   .sw input{accent-color:var(--green);width:15px;height:15px}
+  /* 眼镜上的智能体 */
+  .agents{overflow-y:auto;margin:0 -2px}
+  /* 折叠头做成真 button：整行可点、有 hover、键盘 Tab 也能到 */
+  .aghead{display:flex;align-items:center;gap:6px;width:100%;background:none;border:0;padding:0;margin:0 0 2px;
+          font:inherit;font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+          color:var(--text);cursor:pointer;text-align:left}
+  .aghead:hover{color:var(--green)}
+  .aghead .caret{font-size:9px;opacity:.7;transition:transform .15s;color:var(--muted)}
+  .aghead .agcount{color:var(--green);letter-spacing:0;font-weight:600}
+  .aghead .aghint{margin-left:auto;font-size:10px;color:var(--muted);font-weight:400;letter-spacing:0;text-transform:none}
+  /* 商店包动辄八九个、还带旧版本子行，会把开发版整个挤出可视区。
+     现在开发版永远排在最前，商店那组默认收起。 */
+  .agsum{font-size:10.5px;color:var(--muted);padding:0 2px 6px;font-family:ui-monospace,Consolas,monospace}
+  .agsum b{color:var(--green);font-weight:600}
+  .agsum b.mut{color:var(--text);opacity:.65}
+  .ag{display:flex;align-items:flex-start;gap:8px;padding:7px 8px;border-radius:7px;border:1px solid transparent}
+  .ag:hover{border-color:var(--line);background:rgba(57,255,136,.04)}
+  .ag .ameta{min-width:0;flex:1}
+  .ag .aname{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ag .asub{font-size:10px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ag .adel{flex:none;padding:2px 8px;font-size:11px;border-radius:6px;color:var(--red);border-color:rgba(255,90,90,.35);white-space:nowrap;min-width:48px;text-align:center}
+  .ag .adel:hover{background:rgba(255,90,90,.12);border-color:var(--red)}
+  .ag .adel.armed{background:var(--red);color:#0a0a0a;border-color:var(--red);font-weight:600}
+  .ag .adel:disabled{opacity:.35}
+  .aempty{font-size:11.5px;color:var(--muted);padding:6px 2px}
+  .agroup{font-size:10px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;padding:8px 2px 4px;border-top:1px dashed var(--line);margin-top:4px;cursor:pointer;user-select:none;display:flex;align-items:center;gap:5px}
+  .agroup:hover{color:var(--text)}
+  .agroup .caret{font-size:8px;opacity:.7;transition:transform .15s}
+  .agroup.collapsed .caret{transform:rotate(-90deg)}
+  .agroup:first-child{border-top:0;margin-top:0;padding-top:2px}
+  .aold{font-size:10px;color:var(--amber);margin-top:2px;cursor:help}
+  /* ── 可拖动分隔条 ──────────────────────────────────────────
+     左右分栏 + 右栏各卡片之间都能拖。拖动结果存 localStorage，
+     下次开窗还是你调过的样子。 */
+  .vsplt{flex:none;width:6px;cursor:col-resize;position:relative;z-index:5;background:transparent}
+  .vsplt::after{content:'';position:absolute;top:0;bottom:0;left:2px;width:2px;background:transparent;transition:background .15s}
+  .vsplt:hover::after,.vsplt.dragging::after{background:var(--green);opacity:.6}
+  /* 横条不占额外高度：用负 margin 收掉一半，视觉上正好压在分隔线上。
+     但它绝不能溢出到卡片身上 —— 所以给卡片加了 overflow:hidden，
+     而且这里只负 2px，热区基本落在自己那 6px 里。 */
+  .hsplt{flex:none;height:6px;cursor:row-resize;position:relative;z-index:6;margin:-2px 0;background:transparent}
+  .hsplt::after{content:'';position:absolute;left:14px;right:14px;top:2px;height:2px;background:transparent;transition:background .15s;border-radius:2px}
+  .hsplt:hover::after,.hsplt.dragging::after{background:var(--green);opacity:.9}
+  /* 拖动时别让 iframe/图片抢事件，也别选中文字 */
+  body.dragging{user-select:none;cursor:inherit}
+  body.dragging iframe,body.dragging img,body.dragging canvas{pointer-events:none}
+  /* 兜底：内容实在放不下时整栏可滚，绝不让下面几块被压成 0 高。
+     注意别在这里写 .right>...{min-height:0} —— 那会把 .files 的
+     保底高度干掉，flex 分完空间后文件列表直接变 0，看着就是"消失了"。 */
+  .right{overflow-y:auto}
 </style>
 </head>
 <body>
+<!-- 单绿校色滤镜：与后端 server.js 的 toGreen() 完全同一套系数
+     lum = 0.299R + 0.587G + 0.114B ；输出 R=0, G=min(255, lum*1.06), B=0
+     feColorMatrix 的最后一列是偏移量（按 0~255 直接加减），这里不需要偏移所以留 0。 -->
+<svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+  <filter id="monoGreen" color-interpolation-filters="sRGB">
+    <feColorMatrix type="matrix" values="
+      0     0     0     0 0
+      0.317 0.622 0.121 0 0
+      0     0     0     0 0
+      0     0     0     1 0" />
+  </filter>
+</svg>
 <div id="app">
   <div class="left">
     <div class="topbar">
@@ -93,38 +211,241 @@
     </div>
   </div>
 
-  <div class="right">
-    <div class="card">
-      <h3>设备</h3>
+  <div class="vsplt" id="vsplt" title="拖动调节左右宽度"></div>
+
+  <div class="right" id="right">
+    <div class="card" id="cardDev" data-min="100">
+      <button type="button" id="devHead" class="aghead">
+        <span class="caret" id="devCaret">▼</span>
+        <span>设备</span>
+        <span id="devHint" class="aghint">更多</span>
+      </button>
       <div class="kv"><span>型号</span><span id="kModel">—</span></div>
-      <div class="kv"><span>序列号</span><span id="kSerial">—</span></div>
       <div class="kv"><span>分辨率</span><span id="kRes">—</span></div>
-      <div class="kv"><span>像素格式</span><span id="kFmt">—</span></div>
-      <div class="kv"><span>显示层</span><span id="kDisp">—</span></div>
       <div class="kv"><span>抓帧耗时</span><span id="kMs">—</span></div>
-      <div class="kv"><span>本轮帧数</span><span id="kFrames">0</span></div>
+      <div id="devMore">
+        <div class="kv"><span>序列号</span><span id="kSerial">—</span></div>
+        <div class="kv"><span>像素格式</span><span id="kFmt">—</span></div>
+        <div class="kv"><span>显示层</span><span id="kDisp">—</span></div>
+        <div class="kv"><span>本轮帧数</span><span id="kFrames">0</span></div>
+      </div>
       <div id="dispPick" style="display:none;margin-top:9px;padding-top:9px;border-top:1px solid var(--line)">
         <div style="font-size:10px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;margin-bottom:6px">切换显示层</div>
         <div id="dispBtns" class="row" style="flex-wrap:wrap;gap:6px"></div>
       </div>
     </div>
 
-    <div class="card">
+    <div class="hsplt" title="拖动调节高度"></div>
+    <div class="card" id="cardOut" data-min="86">
       <h3>输出</h3>
       <div class="row" style="margin-bottom:8px">
         <button id="btnFolder">打开目录</button>
         <button id="btnRefresh">刷新列表</button>
+        <button id="btnResetLayout" title="把右栏宽度和各部门高度恢复默认">重置布局</button>
       </div>
       <div class="sw"><span>预览自动抓帧</span><input type="checkbox" id="autopreview" checked></div>
     </div>
 
-    <div class="files" id="files"></div>
-    <div class="logs" id="logs"></div>
+    <div class="hsplt" title="拖动调节高度"></div>
+    <div class="card" id="cardAg">
+      <button type="button" id="agHead" class="aghead">
+        <span class="caret" id="agCaret">▼</span>
+        <span>眼镜上的智能体</span>
+        <span id="agCount" class="agcount"></span>
+        <span id="agHint" class="aghint">点开</span>
+      </button>
+      <div class="agents" id="agents" style="display:none"><div class="aempty">读取中…</div></div>
+      <div class="row" id="agFoot" style="margin-top:8px;display:none">
+        <button id="btnAgRefresh">重新读取</button>
+      </div>
+    </div>
+
+    <div class="hsplt" title="拖动调节高度"></div>
+    <div class="files" id="files" data-min="60"></div>
+    <div class="hsplt" title="拖动调节高度"></div>
+    <div class="logs" id="logs" data-min="48"></div>
   </div>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
+
+/* ── 可拖动分隔条 + 智能体卡片折叠 ─────────────────────────────
+ * 左右分栏一条竖的，右栏各块之间几条横的。inline 高度 + localStorage 记忆。
+ *
+ * 这里的排版原则是被用户骂出来的：
+ *   右栏是 flex 列，所有块加起来一旦超过窗口高度，flex 就会把
+ *   「文件名列表」和「日志」压成 0 高 —— 表现就是加了智能体卡片后
+ *   截图/录制列表凭空消失。所以智能体卡片默认折叠成一行，
+ *   文件列表保底 min-height，整栏再加一层滚动兜底。
+ */
+(function initSplitters(){
+  const LS_W = 'rk.split2.rightW';
+  const LS_H = 'rk.split2.heights';
+  const LS_AG = 'rk.split2.agOpen';
+  const app = $('app'), right = $('right'), vs = $('vsplt');
+
+  const readH = () => {
+    try { return JSON.parse(localStorage.getItem(LS_H) || '{}'); } catch(_) { return {}; }
+  };
+  const saveH = (o) => { try { localStorage.setItem(LS_H, JSON.stringify(o)); } catch(_) {} };
+
+  /* 恢复右栏宽度 */
+  const w = parseInt(localStorage.getItem(LS_W) || '', 10);
+  if (w >= 240 && w <= 720) right.style.width = w + 'px';
+
+  /* ── 智能体卡片：折叠 / 展开 ────────────────────────────── */
+  const cardAg = $('cardAg'), agHead = $('agHead'), agCaret = $('agCaret');
+  const agBody = $('agents'), agFoot = $('agFoot'), agHint = $('agHint');
+  function setAgOpen(open, remember){
+    cardAg.classList.toggle('open', open);
+    agBody.style.display = open ? '' : 'none';
+    agFoot.style.display = open ? '' : 'none';
+    agCaret.style.transform = open ? '' : 'rotate(-90deg)';
+    agHint.textContent = open ? '收起' : '点开';
+    /* 展开时清掉之前拖出来的固定高度，让它按 flex 拿空间 */
+    if (open){ cardAg.style.flex = ''; cardAg.style.height = ''; }
+    if (remember) { try { localStorage.setItem(LS_AG, open ? '1' : '0'); } catch(_){} }
+  }
+  /* 「重置布局」：清掉所有拖动记忆 + 内联尺寸，回到出厂排版 */
+  setTimeout(() => {
+    const btn = $('btnResetLayout');
+    if (!btn) return;
+    btn.onclick = () => {
+      try { localStorage.removeItem(LS_W); localStorage.removeItem(LS_H); } catch(_) {}
+      right.style.width = '';
+      for (const id of ['cardDev','cardOut','cardAg','files','logs']){
+        const el = $(id); if (!el) continue;
+        el.style.flex = ''; el.style.height = ''; el.style.minHeight = '';
+      }
+      setAgOpen(false, true);
+      setDevOpen(false, true);
+      if (typeof refreshFiles === 'function') refreshFiles();
+      if (typeof setHint === 'function') setHint('布局已恢复默认');
+    };
+  }, 0);
+  setAgOpen(localStorage.getItem(LS_AG) === '1', false);
+
+  /* ── 设备卡片：默认只留三行关键信息 ────────────────────────
+     七行 kv 加起来近 200px，在 860 高的窗口里够呛，
+     经常把下面的文件列表挤没。默认收起，要细节点一下。 */
+  const devMore = $('devMore'), devHead = $('devHead'),
+        devCaret = $('devCaret'), devHint = $('devHint');
+  const LS_DEV = 'rk.split2.devOpen';
+  function setDevOpen(open, remember){
+    devMore.style.display = open ? '' : 'none';
+    devCaret.style.transform = open ? '' : 'rotate(-90deg)';
+    devHint.textContent = open ? '收起' : '更多';
+    $('cardDev').dataset.min = open ? '150' : '100';
+    if (remember) { try { localStorage.setItem(LS_DEV, open ? '1' : '0'); } catch(_){} }
+  }
+  setDevOpen(localStorage.getItem(LS_DEV) === '1', false);
+  devHead.onclick = () => {
+    setDevOpen(devMore.style.display === 'none', true);
+  };
+  agHead.onclick = () => {
+    const open = !cardAg.classList.contains('open');
+    setAgOpen(open, true);
+    /* 展开时用缓存重渲染一次（折叠期间数据可能已经变了）。
+       注意脚本顺序：agLast 声明在这个 IIFE 之后，直接引用会撞上
+       暂时性死区，所以用 typeof 探一下。 */
+    if (open){
+      try { if (typeof agLast !== 'undefined' && agLast) renderAgents(agLast); } catch (_) {}
+    }
+  };
+
+  /* 恢复各块高度 */
+  const store = readH();
+  for (const id of ['cardDev','cardOut','files','logs']){
+    const el = $(id);
+    if (!el) continue;
+    const h = store[id];
+    if (typeof h === 'number' && h > 20){
+      el.style.flex = '0 0 ' + h + 'px';
+      el.style.height = h + 'px';
+    }
+  }
+  if (typeof store.cardAg === 'number' && store.cardAg > 40) {
+    cardAg.style.flex = '0 0 ' + store.cardAg + 'px';
+    cardAg.style.height = store.cardAg + 'px';
+  }
+
+  /* 通用拖动骨架 */
+  function drag(handle, onStart, onMove, onEnd){
+    handle.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const st = onStart(e);
+      handle.classList.add('dragging');
+      document.body.classList.add('dragging');
+      const move = (ev) => onMove(ev, st);
+      const up = () => {
+        handle.classList.remove('dragging');
+        document.body.classList.remove('dragging');
+        window.removeEventListener('mousemove', move);
+        window.removeEventListener('mouseup', up);
+        if (onEnd) onEnd(st);
+      };
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', up);
+    });
+  }
+
+  /* 竖条：调右栏宽度 */
+  drag(vs,
+    (e) => ({ x: e.clientX, w: right.getBoundingClientRect().width }),
+    (e, st) => {
+      const max = Math.max(240, app.getBoundingClientRect().width - 320);
+      const nw = Math.min(max, Math.max(240, st.w + (st.x - e.clientX)));
+      right.style.width = nw + 'px';
+      st.now = nw;
+    },
+    (st) => { if (st.now) try { localStorage.setItem(LS_W, String(Math.round(st.now))); } catch(_){} }
+  );
+
+  /* 横条：紧邻的上一个块调高度 */
+  for (const hs of document.querySelectorAll('.hsplt')){
+    const target = hs.previousElementSibling;
+    if (!target || !target.id) continue;
+    drag(hs,
+      (e) => {
+        /* 量「内容本身需要多少」：先卸掉内联尺寸，让它按内容自然撑开，
+           读 scrollHeight，再还原。往下拖时不许低于这个值，
+           否则按钮会被裁掉、或者溢出压到下一块上。 */
+        const prevH = target.style.height, prevF = target.style.flex;
+        target.style.height = ''; target.style.flex = '0 0 auto';
+        const natural = target.scrollHeight;
+        target.style.height = prevH; target.style.flex = prevF;
+        return {
+          y: e.clientY,
+          h: target.getBoundingClientRect().height,
+          natural: Math.max(60, natural + 4),
+        };
+      },
+      (e, st) => {
+        const dsMin = parseInt(target.dataset.min || '40', 10);
+        const min = Math.max(dsMin, st.natural);
+        /* 上限：别把整栏撑爆，给下面留 100px */
+        const minLeft = 100;
+        const max = st.h + (right.getBoundingClientRect().bottom - e.clientY) - minLeft;
+        const nh = Math.min(Math.max(min, st.h + (e.clientY - st.y)), Math.max(min, max));
+        target.style.flex = '0 0 ' + nh + 'px';
+        target.style.height = nh + 'px';
+        /* 硬下界：即使上面的 clamp 因为窗口尺寸算出更小的值，
+           也不许比内容自然高度更矮 —— 这条是防"拖完内容被裁"的兜底。 */
+        target.style.minHeight = min + 'px';
+        st.now = nh;
+        st.id = target.id;
+      },
+      (st) => {
+        if (!st.id || !st.now) return;
+        const o = readH();
+        o[st.id] = Math.round(st.now);
+        saveH(o);
+      }
+    );
+  }
+})();
+
 const api = {
   status: () => fetch('/api/status').then(r => r.json()),
   connect: () => fetch('/api/connect', {method:'POST'}).then(r => r.json()),
@@ -132,7 +453,23 @@ const api = {
   recStart: () => fetch('/api/record/start', {method:'POST'}).then(r => r.json()),
   recStop: () => fetch('/api/record/stop', {method:'POST'}).then(r => r.json()),
   files: () => fetch('/api/files').then(r => r.json()),
+  agents: () => fetch('/api/agents').then(r => r.json()),
+  uninstall: (body) => fetch('/api/agents/uninstall', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  }).then(r => r.json()),
   folder: () => fetch('/api/openfolder', {method:'POST'}).then(r => r.json()),
+  /* 在资源管理器里定位到具体文件（右键 →「打开所在文件夹」） */
+  reveal: (rel) => fetch('/api/reveal?rel=' + encodeURIComponent(rel)).then(r => r.json()),
+  /* 用系统默认程序打开文件（双击） */
+  openfile: (rel) => fetch('/api/openfile?rel=' + encodeURIComponent(rel)).then(r => r.json()),
+  /* 删除文件（右键 →「删除」） */
+  del: (rel) => fetch('/api/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ rel }),
+  }).then(r => r.json()),
 };
 
 let mono = false, recording = false, recStartedAt = 0, busy = false, recMode = '';
@@ -234,6 +571,41 @@ function setHint(t){ $('hint').textContent = t; }
 
 function applyStatus(s){
   dot.className = 'dot' + (s.connected ? ' on' : (s.lastError ? ' err' : ''));
+
+  /* 关键修复（2026-12-24）：设备「后连上」时要自动升级到实时流。
+   *
+   * 以前只有 init() 那一刻判断一次「连上了吗」，连上就走 live，没连就走截屏。
+   * 但用户的真实操作顺序永远是：先开程序（设备还没连）→ 再插线 → 设备才出现。
+   * 于是 init 时 connected=false，一路走截屏轮询，之后设备连上了也没人管，
+   * 永远停在 2.5fps 的截图模式 —— 这就是「帧数还是很低」的真正原因之一。
+   * 代码本身没错，是这条升级路径压根没写。
+   *
+   * 现在：每次状态轮询发现「已连接 + 还在截屏模式 + 没在录制」就自动升级一次。
+   * autoUpgraded 防止反复尝试，避免每 1.5 秒踢一次实时流。 */
+  if (s.connected && !liveRunning && !recording && !s.live?.running && !autoUpgraded && hasWebCodecs()) {
+    autoUpgraded = true;
+    setHint('设备已连接，正在切换到实时流（60fps）…');
+    /* 关键修复（2026-12-26）：停截屏时要把旧图一起收掉。
+       以前只 stopPreview() 掐了定时器，img 还挂在那儿显示，
+       要等到 startLive 解出第一帧才隐藏 —— 那几百毫秒里
+       canvas（尺寸一设就有布局盒）+ img 同时存在，把 flex 居中顶偏，
+       画面横跳半幅。CSS 绝对定位已经兜住了挤位，这里同时收干净。 */
+    stopPreview();
+    preview.style.display = 'none';
+    startLive().then((ok) => {
+      if (!ok) { setHint('实时流不可用，使用截屏模式'); startPreview(); }
+    }).catch(() => { startPreview(); });
+  }
+  /* 设备掉线后允许下次重新升级 */
+  if (!s.connected) autoUpgraded = false;
+
+  /* 智能体列表跟着连接状态走：插上线/拔线都自动重读一次，
+   * 不做定时轮询 —— 这个列表只有用户手动装卸才会变，白跑 adb 没意义。 */
+  if (s.connected !== agConn){
+    agConn = s.connected;
+    loadAgents(true);
+  }
+
   $('devText').textContent = s.connected ? `${s.model || 'Rokid Glasses'} · 已连接` : (s.lastError || '未连接');
   $('resText').textContent = s.width ? `${s.width}×${s.height}` : '—';
   $('kModel').textContent = s.model || '—';
@@ -308,6 +680,197 @@ function renderDispPick(s){
   });
 }
 
+/* ============ 眼镜上的智能体：读取 + 卸载 ============
+ * 卸载走设备自带的 content provider，不是 adb uninstall（那是安卓 App 的事，
+ * 跟 AIUI 智能体不是一套东西）。provider 回 true 只代表"请求被接受"，
+ * 所以后端会再等文件真消失才回话；前端这边只认 gone=true。
+ *
+ * 删除是不可逆的，这里做成两段式：第一下按钮变成红色「确认」，
+ * 3 秒内再点才真发请求，超时自动回退。不做弹窗是因为这面板窄，
+ * 而且误触率比确认框低。
+ */
+let agTimer = null, agArmed = null, agArmedTimer = null, agBusy = false;
+/* 上一次看到的连接状态。applyStatus 里靠它判断"连接状态变了"，变了才重读列表。 */
+let agConn = null;
+/* 商店那组是否展开。默认收起——商店包动辄八九个还带旧版本子行，
+   一屏就把开发版（用户真正在用的）顶到滚动区外面去了。 */
+let agStoreOpen = false;
+/* 上一次的接口返回，折叠/展开时直接拿它重渲染，不重新读设备。 */
+let agLast = null;
+
+function fmtBytes(b){
+  if (!b && b !== 0) return '—';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+}
+
+function makeAgentRow(a){
+  const row = document.createElement('div');
+  row.className = 'ag';
+  const meta = document.createElement('div');
+  meta.className = 'ameta';
+  const nm = document.createElement('div');
+  nm.className = 'aname';
+  nm.textContent = a.name;
+  nm.title = a.desc || a.name;
+
+  const sub = document.createElement('div');
+  sub.className = 'asub';
+  /* 面板只有 300 出头，Identity 全写会把体积挤没。
+     商店包显示「版本 · 体积」，开发包显示「体积 · #短ID」。 */
+  if (a.source === 'store'){
+    sub.textContent = 'v' + (a.version || '?') + ' · ' + fmtBytes(a.bytes);
+    sub.title = a.dir || '';
+  }else{
+    const shortId = a.agentId ? '#' + a.agentId.replace('develop.rokid.agent.', '').slice(0, 8) : '无 ID 记录';
+    sub.textContent = fmtBytes(a.bytes) + ' · ' + shortId;
+    sub.title = a.agentId || a.dir || '';
+  }
+  meta.append(nm, sub);
+
+  /* 旧版本残留：升级后留下的老目录，白占空间。展开可看明细。 */
+  if (a.oldVersions && a.oldVersions.length){
+    const old = document.createElement('div');
+    old.className = 'aold';
+    old.textContent = `另有 ${a.oldVersions.length} 个旧版本 · 占 ${fmtBytes(a.duplicateBytes)}`;
+    old.title = a.oldVersions.map(v => 'v' + v.version + '  ' + fmtBytes(v.bytes)).join('\n');
+    meta.append(old);
+  }
+
+  const del = document.createElement('button');
+  del.className = 'adel';
+  del.textContent = '卸载';
+  del.disabled = !a.canUninstall;
+  if (!a.canUninstall) del.title = '这个包没有可用的身份标识，删不掉';
+  del.onclick = () => onUninstallClick(a, del);
+
+  row.append(meta, del);
+  return row;
+}
+
+function renderAgents(r){
+  const box = $('agents'), cnt = $('agCount');
+  if (!r || r.ok === false){
+    cnt.textContent = '';
+    box.innerHTML = `<div class="aempty" style="color:var(--red)">读取失败：${(r && r.error) || '设备没响应'}</div>`;
+    return;
+  }
+  if (!r.connected){
+    cnt.textContent = '';
+    box.innerHTML = '<div class="aempty">设备未连接，插上线再「重新读取」</div>';
+    return;
+  }
+  const list = r.agents || [];
+  cnt.textContent = list.length ? `（${list.length}）` : '';
+  if (!list.length){
+    box.innerHTML = '<div class="aempty">眼镜上还没有智能体</div>';
+    return;
+  }
+  box.innerHTML = '';
+
+  /* 开发版 = 插线自己装的、正在改的那几个，用户日常真正在用的就是这批，
+     所以永远排最前。商店版一次能装八九个还带旧版本子行，默认收起，
+     不然它一屏就把开发版彻底挤出去了（这是上次「我的智能体都不在」的真因）。 */
+  const dev = list.filter(a => a.source === 'develop');
+  const store = list.filter(a => a.source === 'store');
+  const fill = (arr) => { for (const a of arr) box.append(makeAgentRow(a)); };
+
+  if (dev.length){
+    const h = document.createElement('div');
+    h.className = 'agroup';
+    h.textContent = `开发版 · ${dev.length} · 正在用`;
+    box.append(h);
+    fill(dev);
+  }
+  if (store.length){
+    const h = document.createElement('div');
+    h.className = 'agroup' + (agStoreOpen ? '' : ' collapsed');
+    const caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.textContent = '▼';
+    h.append(caret, document.createTextNode(`商店 · ${store.length}`));
+    h.title = agStoreOpen ? '收起商店包' : '展开商店包';
+    h.onclick = () => { agStoreOpen = !agStoreOpen; renderAgents(agLast); };
+    box.append(h);
+    if (agStoreOpen) fill(store);
+  }
+
+  /* 一行体量小结，收起状态下也能看清商店那堆占了多大、旧版本白扔了多少。 */
+  const totalBytes = list.reduce((s, a) => s + (a.bytes || 0), 0);
+  const dupBytes = list.reduce((s, a) => s + (a.duplicateBytes || 0), 0);
+  const sum = document.createElement('div');
+  sum.className = 'agsum';
+  sum.innerHTML = `共 ${fmtBytes(totalBytes)}` + (dupBytes
+    ? ` · 旧版本占 <b class="mut">${fmtBytes(dupBytes)}</b>`
+    : '');
+  box.append(sum);
+
+  agLast = r;
+}
+
+async function loadAgents(quiet){
+  if (agBusy) return;
+  if (!quiet) $('agents').innerHTML = '<div class="aempty">读取中…</div>';
+  try{
+    const r = await api.agents();
+    renderAgents(r);
+  }catch(e){
+    renderAgents({ok:false, error:'请求没发出去'});
+  }
+}
+
+function disarm(){
+  if (agArmed){
+    agArmed.classList.remove('armed');
+    agArmed.textContent = '卸载';
+  }
+  agArmed = null;
+  if (agArmedTimer){ clearTimeout(agArmedTimer); agArmedTimer = null; }
+}
+
+async function onUninstallClick(a, btn){
+  if (agBusy) return;
+  /* 第一下：上膛 */
+  if (agArmed !== btn){
+    disarm();
+    agArmed = btn;
+    btn.classList.add('armed');
+    btn.textContent = '确认';
+    setHint(`再点一次就卸载「${a.name}」`);
+    agArmedTimer = setTimeout(() => { disarm(); setHint('空闲中'); }, 3200);
+    return;
+  }
+
+  /* 第二下：真删 */
+  if (agArmedTimer) { clearTimeout(agArmedTimer); agArmedTimer = null; }
+  agBusy = true;
+  btn.classList.remove('armed');
+  btn.textContent = '删除中';
+  btn.disabled = true;
+  setHint(`正在卸载「${a.name}」…`);
+  try{
+    const r = await api.uninstall({ source: a.source, agentId: a.agentId || '', dir: a.dir || '' });
+    if (r && r.ok){
+      log(`已卸载「${a.name}」`);
+      setHint(`已卸载「${a.name}」`);
+      /* 商店包是删本地目录，说清楚它可能被手机端同步推回来 —— 不粉饰。 */
+      if (r.note) log(r.note, 'warn');
+    }else{
+      const msg = (r && r.error) || '设备拒绝了卸载请求';
+      log(`卸载「${a.name}」失败：${msg}`, 'error');
+      setHint('卸载失败：' + msg);
+    }
+  }catch(e){
+    log('卸载请求异常：' + e.message, 'error');
+    setHint('卸载请求没发出去');
+  }finally{
+    agBusy = false;
+    agArmed = null;
+    await loadAgents(true);   // 以设备实际状态回填，不用前端猜
+  }
+}
+
 function currentFps(){
   const now = performance.now();
   fpsWindow = fpsWindow.filter(t => now - t < 2000);
@@ -317,8 +880,17 @@ function currentFps(){
 let frameTimer = null;
 async function grabPreview(){
   if (!frameTimer) return;
+  /* 实时流跑着的时候，截屏轮询不能再往舞台里塞图（2026-12-26）。
+     autoUpgraded 那条升级路径是「先 startLive、再停截屏」，中间有几百毫秒重叠，
+     这段时间 img 和 canvas 会同时显示。CSS 已经用绝对定位兜住了挤位，
+     但两张画面叠着更难看清，干脆在源头上一刀切断。 */
+  if (liveRunning) return;
   try{
-    const res = await fetch('/api/frame?mono=' + (mono?1:0), {cache:'no-store'});
+    /* 预览一律要原色帧，单绿靠 CSS 滤镜叠（见 .stage img.mono）。
+       以前是让后端 /api/frame?mono=1 转好再发，问题有两个：
+       ① 每帧都走一遍 JS 像素循环，2.5fps 时白白多花几十毫秒；
+       ② 来回切开关时，画面上到底是「已转」还是「未转」很难对齐，容易叠两次变暗。 */
+    const res = await fetch('/api/frame?mono=0', {cache:'no-store'});
     if (!res.ok) throw new Error('frame fail');
     const blob = await res.blob();
     if (blob.size < 100) throw new Error('empty');
@@ -351,7 +923,37 @@ function stopPreview(){
  * 解出来的 VideoFrame 直接画到 canvas。
  */
 const liveCanvas = $('liveCanvas');
+/* 最后一帧留一份，切换「单绿校色」时可以立刻按新状态重绘，
+   不用干等下一帧（实时流 60fps 时差别不大，但卡到 2fps 就很难受了）。 */
+let lastLiveFrame = null;
+/* 单绿校色：必须和后端 toGreen() 逐像素一致（R=0, G=0.299R+0.587G+0.114B 再 ×1.06, B=0）。
+   之前用的 ctx.filter='sepia+hue-rotate+saturate' 只是「看起来绿」，
+   sepia 会残留红蓝分量、saturate 又把它放大，取色能测到 B>0 —— 颜色不对。
+   现在色值转换交给 CSS 的 url(#monoGreen)（就是页面里那条 feColorMatrix），
+   GPU 合成、零 JS 开销，画布只在「开关状态变了」时才需要重绘一次。 */
+let liveCtx = null;
+function syncMonoFilter(){
+  liveCanvas.classList.toggle('mono', !!mono);
+  /* 预览图也挂上：走截屏轮询（没 WebCodecs）时同样要能看到单绿效果。
+     看历史截图那一路会主动摘掉，历史文件保持原样不动。 */
+  preview.classList.toggle('mono', !!mono);
+}
+function repaintLive(frame){
+  if (!frame) return;
+  try{
+    const w = frame.displayWidth, h = frame.displayHeight;
+    if (liveCanvas.width !== w || liveCanvas.height !== h){
+      liveCanvas.width = w; liveCanvas.height = h;
+      liveCtx = null;                     // 改尺寸会重置上下文状态，缓存作废
+    }
+    if (!liveCtx) liveCtx = liveCanvas.getContext('2d');
+    /* 画布内容永远存原色，单绿只靠 CSS 滤镜叠加 —— 这样来回开关不会二次劣化 */
+    liveCtx.drawImage(frame, 0, 0);
+  }catch(_){}
+}
 let liveAbort = null, liveRunning = false, liveFrames = 0, liveWin = [];
+/* 自动升级到实时流只做一次，设备掉线后重置（applyStatus 里用） */
+let autoUpgraded = false;
 let liveDecoder = null, liveConfig = null;
 let liveBuf = new Uint8Array(0);
 let liveSawKey = false;
@@ -447,12 +1049,8 @@ function initLiveDecoder(cfg){
   liveDecoder = new VideoDecoder({
     output: (frame) => {
       try{
-        if (liveCanvas.width !== frame.displayWidth || liveCanvas.height !== frame.displayHeight){
-          liveCanvas.width = frame.displayWidth;
-          liveCanvas.height = frame.displayHeight;
-        }
-        const ctx = liveCanvas.getContext('2d');
-        ctx.drawImage(frame, 0, 0);
+        lastLiveFrame = frame;
+        repaintLive(frame);
         liveFrames++;
         const now = performance.now();
         liveWin.push(now);
@@ -472,6 +1070,8 @@ function initLiveDecoder(cfg){
         liveCanvas.style.display = 'block';
         preview.style.display = 'none';
         ph.style.display = 'none';
+        /* 通知 startLive 的看门狗：真出画面了，不用降级 */
+        window.__liveFirstFrame = true;
       } finally { frame.close(); }
     },
     error: (e) => { setHint('解码出错：' + e.message); },
@@ -491,9 +1091,29 @@ async function startLive(){
   liveAbort = new AbortController();
   setHint('正在连接实时流…');
 
+  /* 看门狗：screenrecord 在屏幕没亮时只吐 151 字节参数集，永远等不到 IDR，
+     连接挂在那儿既不报错也不出画面。以前就这么一直空转，用户只看到黑屏 +
+     "实时流已连接"。现在给个期限：6 秒还没解出第一帧就主动放弃、退回截屏，
+     至少让用户看到画面（哪怕只有 2.5fps），而不是对着黑的等。 */
+  let firstFrameDone = false;
+  const watchdog = setTimeout(() => {
+    if (!firstFrameDone && liveRunning) {
+      liveRunning = false;
+      try { liveAbort.abort(); } catch (_) {}
+      setHint('实时流 6 秒无画面，退回截屏模式（多半是眼镜屏幕休眠了，按一下镜子侧键唤醒）');
+      startPreview();
+    }
+  }, 6000);
+  /* 解码回调里会把 window.__liveFirstFrame 置 true，这里轮询吸收成局部标志 */
+  window.__liveFirstFrame = false;
+  const firstFramePoll = setInterval(() => {
+    if (window.__liveFirstFrame) { firstFrameDone = true; clearInterval(firstFramePoll); }
+  }, 200);
+
   try{
     const res = await fetch('/api/live', { signal: liveAbort.signal, cache: 'no-store' });
     if (!res.ok || !res.body){
+      clearTimeout(watchdog);
       liveRunning = false;
       setHint('实时流不可用，退回截屏模式');
       return false;
@@ -538,6 +1158,9 @@ async function startLive(){
             };
             liveCanvas.width = sps.width;
             liveCanvas.height = sps.height;
+            liveCtx = null;               // 尺寸变了，缓存的上下文作废
+            /* 重置尺寸会把 canvas 内容清空，此时 lastLiveFrame 里那帧已经画不上去了，
+               CSS 滤镜倒是还在。等下一个 output 回调自然会重画，不用额外处理。 */
             if (window.__rkDebug) console.log('SPS →', sps, liveConfig.codec);
           }
           liveSps = payload.slice();
@@ -608,6 +1231,8 @@ async function startLive(){
     if (e.name !== 'AbortError') setHint('实时流中断：' + e.message);
   }
 
+  clearTimeout(watchdog);
+  clearInterval(firstFramePoll);
   liveRunning = false;
   if (liveDecoder){ try { liveDecoder.close(); } catch(_){} liveDecoder = null; }
   return true;
@@ -647,6 +1272,11 @@ async function toggleRec(){
           else setHint('录制中（浏览器端 WebM）');
         } else {
           setHint('录制中（设备端 screenrecord）');
+          /* screenrecord 全局只能跑一个实例。设备端录制一旦开跑，
+             实时流那条就被后端掐了，这里同步切回截图预览，
+             否则画面会定住不动，看着像卡死。 */
+          if (liveRunning) stopLive();
+          if ($('autopreview').checked) startPreview();
         }
       }
       else setHint('录制启动失败：' + (r.error||'未知'));
@@ -678,6 +1308,128 @@ function fmtTime(ms){
   return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/* ---------- 文件右键菜单 ----------
+   自己画的菜单，因为浏览器原生 contextmenu 既不美观也没法加「删除」这种动作。
+   行为：
+     单击菜单外任意处 / Esc / 滚动 / 右键别处 → 关掉
+     打开所在文件夹 → /api/reveal（资源管理器里选中该文件）
+     用默认程序打开 → /api/openfile（和双击等价）
+     删除 → 二次确认后 /api/delete，成功后立刻刷新列表
+   只允许同时存在一个菜单实例，show 之前先 closeAll。 */
+let ctxEl = null;
+function closeFileMenu(){
+  if (ctxEl){ ctxEl.remove(); ctxEl = null; }
+}
+function showFileMenu(x, y, rel, name, kind){
+  closeFileMenu();
+  const isImg = kind === 'png';
+  const menu = document.createElement('div');
+  menu.className = 'ctxmenu';
+  menu.innerHTML = `
+    <div class="fname-ctx" title="${name}">${name}</div>
+    <div class="sep"></div>
+    <button type="button" data-act="open"><span class="ico">↗</span>用默认程序打开</button>
+    <button type="button" data-act="reveal"><span class="ico">📁</span>打开所在文件夹</button>
+    <div class="sep"></div>
+    <button type="button" data-act="copy"><span class="ico">⧉</span>复制文件路径</button>
+    <div class="sep"></div>
+    <button type="button" class="danger" data-act="del"><span class="ico">🗑</span>删除${isImg ? '这张截图' : '这个录像'}</button>`;
+  document.body.append(menu);
+
+  /* 贴边修正：菜单宽高要挂到 DOM 里才量得到 */
+  const rc = menu.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const left = Math.min(x, vw - rc.width - 6);
+  const top = Math.min(y, vh - rc.height - 6);
+  menu.style.left = Math.max(4, left) + 'px';
+  menu.style.top = Math.max(4, top) + 'px';
+  /* 兜底：万一 .ctxmenu 那条类样式被别的东西干掉（比如以后改 CSS 手滑），
+     这几个最关键的属性直接内联写死，保证菜单永远看得见、点得到。 */
+  menu.style.opacity = '1';
+  menu.style.pointerEvents = 'auto';
+  menu.style.visibility = 'visible';
+  menu.style.display = 'block';
+
+  menu.oncontextmenu = (e) => e.preventDefault();
+  menu.onclick = async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    e.stopPropagation();
+    const act = btn.dataset.act;
+    if (act === 'open'){
+      closeFileMenu();
+      const r = await api.openfile(rel).catch(err => ({ ok:false, error: err.message }));
+      setHint(r.ok ? `已用系统程序打开 ${name}` : '打开失败：' + (r.error || '未知原因'));
+    } else if (act === 'reveal'){
+      closeFileMenu();
+      const r = await api.reveal(rel).catch(err => ({ ok:false, error: err.message }));
+      setHint(r.ok ? '已在文件夹中定位该文件' : '定位失败：' + (r.error || '未知原因'));
+    } else if (act === 'copy'){
+      closeFileMenu();
+      /* 复制的是绝对路径。浏览器拿不到本机真实路径，
+         所以只能用 /api/reveal 返回的 path —— 为了让 copy 也能用，
+         这里单独问后端一次（不用 reveal，免得顺手弹出资源管理器）。 */
+      try{
+        const r = await fetch('/api/path?rel=' + encodeURIComponent(rel)).then(x => x.json());
+        if (r.ok && r.path){
+          await navigator.clipboard.writeText(r.path);
+          setHint('已复制：' + r.path);
+        } else setHint('复制失败：' + (r.error || '取不到路径'));
+      }catch(err){ setHint('复制失败：' + err.message); }
+    } else if (act === 'del'){
+      closeFileMenu();
+      /* 删除是不可逆的，二次确认一定要有。用原生 confirm 而不是自定义弹窗：
+         这里不是高危批量操作，单个文件、有明确文件名，原生确认够用且不会误点穿透。 */
+      const ok = window.confirm(`确定删除这个文件吗？\n\n${name}\n\n删掉之后没法在软件里恢复，只能去回收站/备份里找。`);
+      if (!ok) return;
+      setHint('正在删除 ' + name + ' …');
+      try{
+        const r = await api.del(rel);
+        if (r.ok){
+          setHint(`已删除 ${name}`);
+          /* 如果舞台正在显示的就是这个文件，得清掉，否则会挂着一个 404 的 img/video */
+          const curPng = preview.src.includes(encodeURI(rel));
+          if (curPng){ preview.removeAttribute('src'); preview.style.display = 'none'; }
+          if (videoEl && videoEl.src.includes(encodeURI(rel))) clearVideo();
+          await refreshFiles();
+          if (!document.querySelector('.file')) ph.style.display = 'block';
+        } else {
+          setHint('删除失败：' + (r.error || '未知原因'));
+        }
+      }catch(err){ setHint('删除失败：' + err.message); }
+    }
+  };
+  ctxEl = menu;
+}
+/* 全局收口：点别处、按 Esc、窗口尺寸变了、滚动时都关掉菜单。
+   这里踩过一个大坑：一开始用了
+     document.addEventListener('scroll', closeFileMenu, true)
+   看起来没问题，但 pollStatus 每 1.5 秒刷一次界面、renderAgents 会改 DOM，
+   内层容器随手就会派发 scroll。菜单刚 pop 出来、cookie 都还没热就被关掉了，
+   表现就是「右键点了没反应，但其实 DOM 里有菜单」。
+   改法：① mousedown 用捕获阶段但只在「不在菜单内」时关；② scroll 改成
+   监听真正会滚的那个容器 + 只在用户真的滚了较远距离才关，别被微小抖动带走。 */
+document.addEventListener('mousedown', (e) => {
+  if (ctxEl && !ctxEl.contains(e.target)) closeFileMenu();
+}, true);
+/* 右键在别处按下也要先关掉上一个菜单（右键不走 mousedown 的 click 流程） */
+document.addEventListener('contextmenu', (e) => {
+  if (ctxEl && !ctxEl.contains(e.target)) closeFileMenu();
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ctxEl) closeFileMenu();
+});
+window.addEventListener('resize', closeFileMenu);
+/* 只在「明显滚动」时才关（>24px），避免子容器 1px 抖动把菜单干掉 */
+let ctxScrollY = 0;
+document.addEventListener('wheel', (e) => {
+  if (!ctxEl) return;
+  ctxScrollY += Math.abs(e.deltaY);
+  if (ctxScrollY > 24) { closeFileMenu(); ctxScrollY = 0; }
+}, { capture: true, passive: true });
+/* 打开菜单时记一次位置，之后 scroll 事件只在页面真正滚过一段才关 */
+function openMenuResetScroll(){ ctxScrollY = 0; }
+
 async function refreshFiles(){
   try{
     const r = await api.files();
@@ -698,12 +1450,18 @@ async function refreshFiles(){
       </div>`;
     }).join('');
     box.querySelectorAll('.file').forEach(el => {
+      /* 单击 = 在右侧舞台里看（原来的行为，不动）。
+         双击 = 让系统默认程序打开它（图片用看图软件、视频用播放器），
+               走 /api/openfile —— 不是浏览器新标签，是真的用本机软件打开。 */
       el.onclick = () => {
         box.querySelectorAll('.file').forEach(x => x.classList.remove('active'));
         el.classList.add('active');
         if (el.dataset.kind === 'png'){
           stopPreview();
           $('autopreview').checked = false;
+          /* 看历史文件要保持它自己保存时的样子（可能本来就是单绿、也可能原色），
+             所以先把滤镜摘掉，别把一张已经单绿过的图再压一遍。 */
+          preview.classList.remove('mono');
           preview.src = '/captures/' + encodeURI(el.dataset.rel);
           preview.style.display = 'block';
           ph.style.display = 'none';
@@ -711,6 +1469,34 @@ async function refreshFiles(){
         } else {
           playVideo(el.dataset.rel, el.dataset.name);
         }
+      };
+
+      el.ondblclick = async (e) => {
+        e.preventDefault();
+        /* 双击会先触发两次 click，把「选中+舞台预览」跑两遍。
+           那两步本身幂等，但视频会被 unload 一次，所以这里索性让双击只做打开动作，
+           舞台状态保持单击那一次的结果。 */
+        setHint(`正在用系统程序打开 ${el.dataset.name} …`);
+        try{
+          const r = await api.openfile(el.dataset.rel);
+          if (r.ok){
+            el.classList.add('dbltopened');
+            setTimeout(() => el.classList.remove('dbltopened'), 1200);
+            setHint(`已用系统程序打开 ${el.dataset.name}`);
+          } else {
+            setHint('打开失败：' + (r.error || '未知原因'));
+          }
+        }catch(err){
+          setHint('打开失败：' + err.message);
+        }
+      };
+
+      el.oncontextmenu = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        box.querySelectorAll('.file').forEach(x => x.classList.remove('active'));
+        el.classList.add('active');
+        showFileMenu(e.clientX, e.clientY, el.dataset.rel, el.dataset.name, el.dataset.kind);
       };
     });
   }catch(e){}
@@ -761,11 +1547,17 @@ $('btnRec').onclick = toggleRec;
 $('btnConnect').onclick = doConnect;
 $('btnRefresh').onclick = () => { refreshFiles(); pollStatus(); };
 $('btnFolder').onclick = () => api.folder();
+$('btnAgRefresh').onclick = () => loadAgents(false);
 $('btnMono').onclick = () => {
   mono = !mono;
   $('btnMono').classList.toggle('primary', mono);
   $('btnMono').textContent = mono ? '单绿校色 · 开' : '单绿校色';
-  setHint(mono ? '按亮度转成真单绿，用于对照眼镜里看到的效果' : '保留帧缓冲原始像素');
+  setHint(mono
+    ? '按亮度重映射成纯绿（对照眼镜真实观感）'
+    : '已关闭 → 设备原始像素，该是什么色就是什么色');
+  /* 画布/预览图里存的永远是原色，开关只动 CSS 滤镜类 —— 即点即变，不用等下一帧，
+     也绝不会出现「反复开关颜色越来越暗」的二次劣化。 */
+  syncMonoFilter();
 };
 $('autopreview').onchange = (e) => {
   if (e.target.checked) startPreview(); else stopPreview();
@@ -773,9 +1565,11 @@ $('autopreview').onchange = (e) => {
 };
 function pinToLive(){
   clearVideo();
-  preview.src = '/api/frame?mono=' + (mono?1:0);
+  /* 同上：抓原色帧，单绿由 CSS 滤镜负责 */
+  preview.src = '/api/frame?mono=0';
   preview.style.display = 'block';
   ph.style.display = 'none';
+  syncMonoFilter();
   document.querySelectorAll('.file').forEach(x => x.classList.remove('active'));
   setHint('实时画面');
 }
@@ -789,6 +1583,8 @@ document.addEventListener('keydown', (e) => {
 
 (async function init(){
   await pollStatus();
+  /* 滤镜类与 mono 初值对齐（目前都是关，但别留一个「按钮说开、画面原色」的缝） */
+  syncMonoFilter();
   const s = await api.status().catch(()=>null);
   if (s && s.connected){
     // 能硬解就走实时流（60fps），否则退回截屏轮询（2.5fps）

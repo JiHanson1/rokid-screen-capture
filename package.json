@@ -1,20 +1,18 @@
 {
   "name": "rokid-screen-capture",
-  "version": "1.5.0",
-  "description": "Rokid Glasses 画面采集台 - USB 直连实时预览 / 截图 / 录制",
-  "main": "server.js",
+  "version": "2.1.1",
+  "description": "Rokid 画面采集台 - USB 直连实时预览 / 截图 / 录制（桌面应用）",
+  "main": "main.js",
   "scripts": {
-    "start": "node server.js",
-    "build": "pkg server.js --target node18-win-x64 --output dist/RokidCapture.exe"
+    "start": "electron .",
+    "dev": "node server.js",
+    "build": "node build.js"
   },
-  "pkg": {
-    "assets": [
-      "public/**/*",
-      "bin/**/*"
-    ],
-    "outputPath": "dist"
+  "devDependencies": {
+    "electron": "^43.3.0",
+    "rcedit": "^4.0.1"
   },
   "dependencies": {
-    "playwright-core": "^1.65.2"
+    "@yodaos-pkg/aix-cli": "^1.0.0"
   }
 }

@@ -14,15 +14,20 @@ let PORT = WANT_PORT;
 const MOCK = process.env.ROKID_MOCK === '1';
 /* 双击 exe 的人不一定知道要自己开浏览器，所以默认自动打开；
  * 设 NO_BROWSER=1 可关闭（自动化测试用）。 */
-const AUTO_BROWSER = process.env.NO_BROWSER !== '1';
+const AUTO_BROWSER = process.env.NO_BROWSER !== '1' && process.env.RK_EMBED !== '1';
 
 /* 打包成 exe 时 __dirname 会指向 pkg 的虚拟快照，不能用来放输出文件。
  * - APP_DIR：程序资源（public / bin）所在位置，源码模式就是本目录，exe 模式是快照内
  * - ROOT：用户的当前目录，captures 和日志写这里，exe 模式取 exe 所在文件夹
  */
 const IS_PKG = typeof process.pkg !== 'undefined';
+/* Electron 桌面版：外部有 BrowserWindow 宿主，后端只当本地服务用。
+ * 此时 __dirname 在 resources\app 里面（安装目录的子目录），
+ * captures / logs 必须写到 exe 同级，不然用户根本找不到文件。 */
+const IS_ELECTRON = !!(process.versions && process.versions.electron);
+const EMBEDDED = process.env.RK_EMBED === '1';
 const APP_DIR = __dirname;
-const ROOT = IS_PKG ? path.dirname(process.execPath) : __dirname;
+const ROOT = (IS_PKG || IS_ELECTRON) ? path.dirname(process.execPath) : __dirname;
 const OUT_ROOT = path.join(ROOT, 'captures');
 const PUBLIC = path.join(APP_DIR, 'public');
 
@@ -467,21 +472,53 @@ function adbQuick(args) {
   });
 }
 
+/* 唤醒屏幕并把常亮打开。返回 true 表示确认屏幕亮着；返回 false 表示「没确认到」，
+ * 但调用方不应因此放弃 —— 检测可能被 adb 并发挤掉而误判，所以一律照常启动
+ * screenrecord，让前端看门狗（6 秒无帧降级）去兜底。 */
 async function keepAwakeOn_() {
-  if (keepAwakeOn || MOCK || !state.connected) return;
+  if (MOCK || !state.connected) return false;
+
+  /* 已经开过常亮：只确认这一刻屏幕是亮的（用户可能中间手动按了休眠键） */
+  if (keepAwakeOn) {
+    for (let i = 0; i < 2; i++) {
+      const st = await adbQuick(['shell', 'dumpsys power | grep mWakefulness=']);
+      if (/Awake/.test(st)) return true;
+      if (i === 0) await adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);
+    }
+    return false;
+  }
+
   keepAwakeOn = true;
   try {
     keepAwakePrev = await adbQuick(['shell', 'settings', 'get', 'global', 'stay_on_while_plugged_in']);
     await adbQuick(['shell', 'svc', 'power', 'stayon', 'true']);
+    /* WAKEUP 只负责亮屏。连发两次是为了覆盖「发第一次时系统正在休眠过渡」的竞态，
+       实测只发一次偶尔 mWakefulness=Awake 但显示层还没恢复，screenrecord 依旧不出帧。 */
     await adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);
-    log('已开启屏幕常亮（看画面时防止眼镜休眠）');
-  } catch (e) { log('开启常亮失败: ' + e, 'warn'); }
+    await adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);
+    log('已发送唤醒指令（看画面时防止眼镜休眠）');
+  } catch (e) { log('发送唤醒失败: ' + e, 'warn'); }
+
   /* 保险：编码器中途因任何原因断了，只要还有人在看就补一次唤醒 */
   if (!keepAwake.timer) {
     keepAwake.timer = setInterval(() => {
       if (live.clients.size > 0) adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);
     }, 15000);
   }
+
+  /* 校验，但只等 1.2 秒。唤不醒就算了，不能因为一次 dumpsys 读不到就否掉整个实时流 ——
+     实测 adb 并发时这条命令会超时返回空串，误判成「屏幕没亮」。 */
+  await new Promise((r) => setTimeout(r, 400));
+  for (let i = 0; i < 3; i++) {
+    const st = await adbQuick(['shell', 'dumpsys power | grep mWakefulness=']);
+    if (/Awake/.test(st)) {
+      log('屏幕已确认唤醒，准备启动实时流');
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  log('屏幕状态未确认（可能是 adb 忙），仍照常启动实时流，由画面结果判定', 'warn');
+  return false;
 }
 
 async function keepAwakeOff_() {
@@ -521,6 +558,35 @@ function liveArgs() {
 
 function startLive() {
   if (live.proc || MOCK || !state.connected) return false;
+
+  /* 关键修复（2026-12-24）：先唤醒，再启动 screenrecord。
+   *
+   * 眼镜默认 20 秒无操作就休眠（screen_off_timeout=20000）。设备处于
+   * Asleep 状态时，screenrecord 能正常启动、退出码 0、stderr 干净，
+   * 但只吐 SPS/PPS 那 151 字节参数集，一帧画面都不给 —— 实测 3 秒 151 字节。
+   * 于是前端 startLive() 等不到 IDR，判定「实时流不可用」，退回 screencap
+   * 轮询，而 screencap 单帧固定 386~403ms，就是用户看到的「2 fps / 491ms」。
+   *
+   * 以前这里是 spawn 之后才 Promise.resolve(keepAwakeOn_())，顺序反了 ——
+   * 编码器启动那一刻屏幕还是黑的，永远拿不到画面。
+   *
+   * 注意：唤醒结果不作为启动的前提。检测命令本身可能被 adb 并发挤掉而误判，
+   * 与其因为读不到状态就放弃，不如照常启动，让前端 6 秒无帧看门狗兜底。 */
+  const ready = keepAwakeOn
+    ? Promise.resolve(true)
+    : keepAwakeOn_().catch((e) => { log('唤醒异常: ' + e, 'warn'); return false; });
+
+  Promise.resolve(ready).then(() => {
+    if (live.proc || !wantLive) return;   // 等待期间被别的路径抢先或已取消
+    spawnScreenrecord();
+  });
+
+  return true;
+}
+
+/* 真正的 spawn。抽出来是为了让 startLive 能先等唤醒完成。 */
+function spawnScreenrecord() {
+  if (live.proc || MOCK || !state.connected) return false;
   const args = liveArgs();
   let p;
   try {
@@ -537,12 +603,6 @@ function startLive() {
   live.head = null;
   live.headBuf = null;
   live.headDone = false;
-  /* 常亮必须 await。以前这里是「不 await 直接往下走」，screenrecord 与三条
-     settings/svc/input 的 adb shell 会话在同一个 adb server 上并发起跑，
-     眼镜端 exec-out 会被顶掉，本地立刻拿到 code=5、0 字节、stderr 空，
-     然后 cleanup→重启→再被顶掉，形成「画面永远 0 帧」的死循环。
-     而单独手动跑 screenrecord 完全正常，所以特别难查。 */
-  Promise.resolve(keepAwakeOn_()).catch(() => {});
   log('实时流启动（screenrecord H.264 → WebCodecs） args=' + JSON.stringify(adbArgs(args)));
 
   p.stdout.on('data', (chunk) => {
@@ -614,6 +674,32 @@ function stopLive() {
   keepAwakeOff_();
 }
 let wantLive = false;
+
+/* 录制期间必须让路。
+ * Android 只允许一个 screenrecord 实例：实时预览已经把 screenrecord 占满了
+ * （每 180 秒自动重启一次），这时候点「开始录制」第二个实例直接起不来，
+ * 结果就是按钮转了圈、captures 里什么都没有。日志里能看到
+ * 「实时流启动…编码器进程结束」一直在循环，而录制一条都没落盘。
+ * 所以进录制前先掐掉实时流，录完再拉起来（前端会自动重连）。
+ */
+let livePausedForRec = false;
+function pauseLiveForRecord() {
+  if (live.clients.size === 0 && !live.proc) return false;
+  livePausedForRec = true;
+  log('开始录制 → 暂停实时流（screenrecord 只能跑一个实例）');
+  stopLive();
+  return true;
+}
+function resumeLiveAfterRecord() {
+  if (!livePausedForRec) return;
+  livePausedForRec = false;
+  /* 编码器进程真正退出需要一点时间，立刻重启会撞上 "另一个 screenrecord 在跑"，
+     给它 1.2 秒缓一缓再拉起。 */
+  setTimeout(() => {
+    if (live.clients.size > 0) { wantLive = true; if (!live.proc) startLive(); }
+  }, 1200);
+  log('录制结束 → 恢复实时流');
+}
 
 /* ---------------- 目录与文件 ---------------- */
 function dayDir() {
@@ -730,9 +816,17 @@ async function startRecord() {
   const deviceSide = !MOCK && (await hasScreenrecord());
   if (deviceSide) {
     rec.mode = 'screenrecord';
+    /* 先把实时流的 screenrecord 掐掉并等它真正退出，否则新实例必失败。 */
+    pauseLiveForRecord();
+    await new Promise(r => setTimeout(r, 600));
     rec.active = true;
     rec.starting = false;
-    recLoop().then(() => { rec.active = false; rec.starting = false; log('录制结束'); });
+    recLoop().then(() => {
+      rec.active = false;
+      rec.starting = false;
+      log('录制结束');
+      resumeLiveAfterRecord();
+    });
     return { ok: true, mode: rec.mode, dir: rec.dir, ts: rec.ts };
   }
 
@@ -771,6 +865,319 @@ function saveUploadedWebm(buf) {
   return { name, rel, size: buf.length };
 }
 
+/* ---------------- 眼镜上的智能体 ----------------
+ * 【2026-12-26 关键修正】眼镜上其实有两套完全独立的智能体来源，一开始只读了第二套，
+ * 所以用户看到「商店装了一堆，面板里只有一个」，以为读取错了。
+ *
+ * ① 商店正式版（用户日常用的，数量最多的那个）
+ *    /sdcard/jsai/runtime/<uuid>_<version>_<hash>/
+ *      一个目录 = 一个版本。同一个 uuid 出现多个目录 = 升级留下的旧版本残留。
+ *    /sdcard/jsai/data/<同名目录>/     ← 该智能体的本地存储（storage.json 等）
+ *    名字不在 app.json.name 里（大多数包没这个字段），要依次看：
+ *      app.json.name → app.json.window.navigationBarTitleText → AGENTS.md 第一行 "# xxx"
+ *
+ * ② 开发调试版（插线自己装的）
+ *    /sdcard/aiui/package/*.aix + developer_manifest.json
+ *    包名长这样 develop.rokid.agent.<uuid>.aix
+ *
+ * 系统里还有个 content://com.rokid.os.sprite.assistserver.aiui.packages 的正式通道，
+ * 但读它需要 com.rokid.os.sprite.permission.ACCESS_AIUI_PACKAGES 权限，
+ * shell(uid=2000) 会被 SecurityException 拒掉，adb root 在 production build 上也起不来。
+ * 所以只能读 /sdcard 上的落地文件 —— 这也是为什么这里全靠文件系统判断，没有优雅 API。
+ */
+const DEVELOP_URI = 'content://com.rokid.aiui.develop';
+const PACKAGE_DIR = '/sdcard/aiui/package';
+const STORE_DIR = '/sdcard/jsai/runtime';
+const STORE_DATA_DIR = '/sdcard/jsai/data';
+/* 商店包目录名：<32位uuid>_<版本号>_<8位hash>。删之前必须过这个正则，
+ * 否则一个没校验的 rm -rf 就能把整个 runtime 目录送走。 */
+const STORE_PKG_RE = /^[0-9a-f]{32}_[0-9A-Za-z.]+_[0-9a-f]{8}$/;
+
+/* content call 输出形如 Result: Bundle[{result_data={"ok":true,...}}]。
+ * 不能直接 JSON.parse 整段，得把 result_data 后面那个 JSON 对象抠出来。 */
+function parseDevelopResult(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return { errorCode: 'EMPTY_OUTPUT' };
+  if (trimmed.startsWith('{')) { try { return JSON.parse(trimmed); } catch (_) { return { errorCode: 'BAD_JSON' }; } }
+  const idx = trimmed.indexOf('result_data=');
+  if (idx < 0) return { errorCode: 'NO_RESULT_DATA', raw: trimmed.slice(0, 200) };
+  const tail = trimmed.slice(idx + 'result_data='.length).trimStart();
+  if (!tail.startsWith('{')) return { errorCode: 'BAD_RESULT_DATA' };
+  let depth = 0, quoted = false, escaped = false;
+  for (let i = 0; i < tail.length; i++) {
+    const c = tail[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) {
+      try { return JSON.parse(tail.slice(0, i + 1)); } catch (_) { return { errorCode: 'BAD_RESULT_DATA' }; }
+    }
+  }
+  return { errorCode: 'INCOMPLETE_RESULT_DATA' };
+}
+
+/* ---------- 商店正式版：一个 shell 把所有包的元数据一次捞回来 ----------
+ * 13 个包逐个 adb 调用要 13 次往返（每次 300ms+），一次 shell 里循环完只要一趟。
+ * 输出用 @@ 分隔，避免文件名里的空格/特殊字符干扰。 */
+async function listStoreAgents() {
+  /* 注意：这里是「换行拼接」不是「分号拼接」。用小分号拼会得到
+   * `for ...; do; ...` —— do 后面多一个分号，sh 直接 syntax error，
+   * 整个列表返回空，看起来像"商店没装东西"（踩过一次）。 */
+  const script = [
+    `for d in $(ls ${STORE_DIR} 2>/dev/null)`,
+    `do`,
+    `  p="${STORE_DIR}/$d"`,
+    `  [ -d "$p" ] || continue`,
+    `  echo "@@PKG:$d"`,
+    `  echo "@@SIZE:$(du -sk "$p" 2>/dev/null | awk '{print $1}')"`,
+    `  echo "@@APP:$(cat "$p/app.json" 2>/dev/null | tr -d '\\n\\r')"`,
+    `  echo "@@H1:$(head -1 "$p/AGENTS.md" 2>/dev/null | tr -d '\\r')"`,
+    `  echo "@@D2:$(sed -n '3p' "$p/AGENTS.md" 2>/dev/null | tr -d '\\r')"`,
+    `  echo "@@END"`,
+    `done`,
+  ].join('\n');
+  const r = await runText(adbArgs(['shell', script]), { timeout: 40000 });
+  const lines = (r.text || '').replace(/\r/g, '').split('\n');
+
+  const pkgs = [];
+  let cur = null;
+  for (const line of lines) {
+    if (line.startsWith('@@PKG:')) { cur = { dir: line.slice(6).trim(), app: '', h1: '', d2: '', kb: 0 }; pkgs.push(cur); }
+    else if (!cur) continue;
+    else if (line.startsWith('@@SIZE:')) cur.kb = Number(line.slice(7).trim()) || 0;
+    else if (line.startsWith('@@APP:')) cur.app = line.slice(6);
+    else if (line.startsWith('@@H1:')) cur.h1 = line.slice(5).trim();
+    else if (line.startsWith('@@D2:')) cur.d2 = line.slice(5).trim();
+  }
+
+  const agents = [];
+  for (const p of pkgs) {
+    if (!STORE_PKG_RE.test(p.dir)) continue;   // 不是标准包目录，跳过（可能有 .tmp/.staging 之类）
+    const [id32, ver] = p.dir.split('_');
+    let app = {};
+    try { app = JSON.parse(p.app); } catch (_) { app = {}; }
+    /* 名字三级回退。实测大多数商店包的 app.json 里没有 name 字段，
+     * 只有 window.navigationBarTitleText；再没有就看 AGENTS.md 的一级标题。 */
+    let name = (typeof app.name === 'string' && app.name.trim()) || '';
+    if (!name) {
+      const t = app.window && app.window.navigationBarTitleText;
+      if (typeof t === 'string' && t.trim()) name = t.trim();
+    }
+    if (!name && p.h1.startsWith('# ')) name = p.h1.slice(2).trim();
+    if (!name) name = id32.slice(0, 8);
+
+    /* 商店包普遍没有 app.description 字段（实测 8 个里只有开发的「随口记」有），
+     * 所以描述退回 AGENTS.md 第 3 行 —— 那行正好是「这是一个……」的介绍语。 */
+    let desc = typeof app.description === 'string' ? app.description.trim() : '';
+    if (!desc && p.d2 && !p.d2.startsWith('#')) desc = p.d2;
+
+    agents.push({
+      source: 'store',
+      sourceLabel: '商店',
+      /* 商店包的「身份」是那个 32 位 uuid，同一个 uuid 的多个版本目录算同一个智能体 */
+      key: id32,
+      name,
+      version: ver || '',
+      desc,
+      dir: p.dir,
+      bytes: p.kb * 1024,
+      canUninstall: true,
+    });
+  }
+
+  /* 同 uuid 多版本归一：保留版本号最大的那个当"当前版本"，
+   * 其余标成旧版本残留（用户看到 3 个「乐享世界杯」会懵）。 */
+  const byId = new Map();
+  for (const a of agents) {
+    if (!byId.has(a.key)) byId.set(a.key, []);
+    byId.get(a.key).push(a);
+  }
+  const merged = [];
+  for (const [, list] of byId) {
+    list.sort((x, y) => cmpVersion(y.version, x.version));
+    const head = list[0];
+    head.oldVersions = list.slice(1).map((v) => ({ dir: v.dir, version: v.version, bytes: v.bytes }));
+    head.duplicateBytes = head.oldVersions.reduce((s, v) => s + v.bytes, 0);
+    merged.push(head);
+  }
+  return merged;
+}
+
+/* 版本号比较：1.4.1 > 1.3.1 > 1.3.0。非纯数字段按字符串比。 */
+function cmpVersion(a, b) {
+  const pa = String(a || '0').split(/[.\-+]/);
+  const pb = String(b || '0').split(/[.\-+]/);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] === undefined ? '0' : pa[i];
+    const y = pb[i] === undefined ? '0' : pb[i];
+    const nx = Number(x), ny = Number(y);
+    if (Number.isFinite(nx) && Number.isFinite(ny)) {
+      if (nx !== ny) return nx - ny;
+    } else if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/* ---------- 开发版 ---------- */
+async function listDevelopAgents() {
+  const script = `for f in ${PACKAGE_DIR}/*.aix; do [ -f "$f" ] && stat -c '%n|%s' "$f"; done; echo '@@MANIFEST@@'; [ -f ${PACKAGE_DIR}/developer_manifest.json ] && cat ${PACKAGE_DIR}/developer_manifest.json`;
+  const r = await runText(adbArgs(['shell', script]), { timeout: 20000 });
+  const out = r.text || '';
+  const [filesPart, manifestPart] = out.includes('@@MANIFEST@@')
+    ? out.split('@@MANIFEST@@')
+    : [out, ''];
+
+  const sizes = new Map();
+  for (const line of filesPart.split(/\r?\n/)) {
+    const bar = line.lastIndexOf('|');
+    if (bar < 0) continue;
+    const fileName = line.slice(0, bar).split('/').pop().trim();
+    const bytes = Number(line.slice(bar + 1).trim());
+    if (fileName.endsWith('.aix') && Number.isFinite(bytes)) sizes.set(fileName, bytes);
+  }
+
+  let manifestPkgs = [];
+  const mtext = (manifestPart || '').trim();
+  if (mtext.startsWith('{')) {
+    try {
+      const m = JSON.parse(mtext);
+      if (Array.isArray(m.packages)) manifestPkgs = m.packages.filter((x) => x && typeof x === 'object');
+    } catch (e) { log('开发版清单解析失败：' + e.message, 'warn'); }
+  }
+  const byFile = new Map(manifestPkgs.filter((x) => typeof x.fileName === 'string').map((x) => [x.fileName, x]));
+
+  return [...sizes.entries()].map(([fileName, bytes]) => {
+    const meta = byFile.get(fileName) || {};
+    const agentId = typeof meta.agentId === 'string' ? meta.agentId : '';
+    return {
+      source: 'develop',
+      sourceLabel: '开发版',
+      key: agentId || fileName,
+      agentId,
+      name: typeof meta.agentName === 'string' && meta.agentName ? meta.agentName : fileName.replace(/\.aix$/i, ''),
+      version: meta.nativeVersion || '',
+      desc: typeof meta.agentDesc === 'string' ? meta.agentDesc : '',
+      dir: fileName,
+      bytes,
+      canUninstall: Boolean(agentId),
+      oldVersions: [],
+      duplicateBytes: 0,
+    };
+  });
+}
+
+async function listInstalledAgents() {
+  if (!state.connected) return { ok: true, connected: false, agents: [] };
+  /* 必须串行，不能用 Promise.all 并发两条 adb shell。
+   * 2026-12-24 踩过一次（keepAwake 的 dumpsys 并发时超时返回空串），
+   * 这次又踩：两个 adb 同时跑，商店那条被判空 → counts.store=0，
+   * 面板上整个商店分组消失，看起来像"根本没读到商店智能体"。
+   * 单条命令各 1~3 秒，串行多花这点时间比读错强得多。 */
+  const store = await listStoreAgents().catch((e) => { log('读商店智能体失败：' + e.message, 'warn'); return []; });
+  const dev = await listDevelopAgents().catch((e) => { log('读开发版智能体失败：' + e.message, 'warn'); return []; });
+  /* 商店版排前面 —— 那才是用户日常在眼镜上看到的那一堆 */
+  const agents = [...store, ...dev];
+  const junk = store.reduce((s, a) => s + (a.duplicateBytes || 0), 0);
+  return {
+    ok: true,
+    connected: true,
+    agent: agents,
+    agents,
+    counts: { store: store.length, develop: dev.length, total: agents.length },
+    reclaimableBytes: junk,
+  };
+}
+
+/* 商店版卸载 = 删目录。
+ *
+ * 说实话：这没有官方 API。商店智能体是手机 App 同步下来的，眼镜端只是个落地目录，
+ * 那个能正经卸载的 provider 上面提过了，shell 没权限。
+ * 所以这里做的是「文件级删除」，并且要如实告诉用户：
+ *   手机上如果还留着这个智能体，下次同步/更新资源包可能又推回来。
+ * 真正的卸载入口在手机 Rokid AI App 里，面板只能帮他清眼镜上的这份。
+ *
+ * 安全边界（很重要）：
+ *  1. dir 必须是 <32hex>_<version>_<8hex> 形态，否则直接拒 —— 防 rm -rf 打偏
+ *  2. 只允许删 STORE_DIR / STORE_DATA_DIR 的直接子目录，拼出来的路径必须仍在这两个前缀下
+ *  3. 不递归删父目录，不碰除了这一个包之外的东西
+ */
+async function uninstallStoreAgent(dir) {
+  if (!state.connected) return { ok: false, error: '设备未连接' };
+  if (!STORE_PKG_RE.test(dir || '')) return { ok: false, error: '包目录名不合法，拒绝删除' };
+
+  const targets = [`${STORE_DIR}/${dir}`, `${STORE_DATA_DIR}/${dir}`];
+  /* 二次校验：拼出来的绝对路径必须以合法前缀开头，且不能再有 ../ */
+  for (const t of targets) {
+    const okPrefix = t.startsWith(STORE_DIR + '/') || t.startsWith(STORE_DATA_DIR + '/');
+    if (!okPrefix || t.includes('..')) return { ok: false, error: '路径校验未通过，拒绝删除' };
+  }
+
+  /* 删之前先确认这个目录真的存在且是我们认的那个包（有 app.json 或 VERSION） */
+  const probe = await runText(adbArgs(['shell', `[ -d ${targets[0]} ] && echo EXISTS || echo MISSING`]), { timeout: 8000 });
+  if (!probe.text.includes('EXISTS')) return { ok: false, error: '这个包目录已经不存在了' };
+
+  const cmd = targets.map((t) => `rm -rf "${t}"`).join('; ');
+  const r = await runText(adbArgs(['shell', cmd]), { timeout: 30000 });
+  if (r.code !== 0 && !/^\s*$/.test(r.text || '')) {
+    log(`删除商店包失败 ${dir}：${r.text}`, 'warn');
+  }
+
+  /* 落盘确认：等它真没了再回话 */
+  let gone = false;
+  for (let i = 0; i < 12; i++) {
+    await new Promise((res) => setTimeout(res, 250));
+    const chk = await runText(adbArgs(['shell', `[ -d ${targets[0]} ] && echo STILL || echo GONE`]), { timeout: 8000 });
+    if (chk.text.includes('GONE')) { gone = true; break; }
+  }
+  log(`删除商店智能体 ${dir} → gone=${gone}`, gone ? 'info' : 'warn');
+  return {
+    ok: gone,
+    accepted: true,
+    gone,
+    dispatched: false,
+    errorCode: '',
+    note: gone
+      ? '已从眼镜上删除。手机上若还留着这个智能体，更新资源包时可能被重新推回，彻底卸载请在 Rokid AI App 里操作。'
+      : '删除命令已发出，但目录还在，可能被系统占用或同步进程立刻重建了',
+  };
+}
+
+async function uninstallAgent(agentId, source, dir) {
+  if (source === 'store') return uninstallStoreAgent(dir);
+  if (!state.connected) return { ok: false, error: '设备未连接' };
+  if (!/^develop\.rokid\.[A-Za-z0-9._-]+$/.test(agentId || '')) {
+    return { ok: false, error: '不是合法的开发智能体 ID' };
+  }
+  /* agentId 已经过白名单正则，不含空格/引号，可以直接拼进 shell 参数。 */
+  const r = await runText(adbArgs(['shell', `content call --uri ${DEVELOP_URI} --method remove --arg ${agentId}`]), { timeout: 30000 });
+  const result = parseDevelopResult(r.text);
+  if (result.errorCode) {
+    return { ok: false, error: '设备没有响应卸载请求（' + result.errorCode + '）', raw: (r.text || '').slice(0, 200) };
+  }
+  const accepted = result.success === true || result.localCompleted === true;
+  log(`卸载智能体 ${agentId} → success=${result.success} localCompleted=${result.localCompleted} dispatched=${result.dispatched}`, accepted ? 'info' : 'warn');
+
+  /* 等设备把文件真删掉再回话。provider 说 true 只表示"收到了"，
+   * 真正算数的是包还在不在 —— 实测删除是异步落盘的，立即查常常还在。 */
+  let gone = false;
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r2) => setTimeout(r2, 250));
+    const chk = await runText(adbArgs(['shell', `[ -f ${PACKAGE_DIR}/${agentId}.aix ] && echo STILL_THERE || echo GONE`]), { timeout: 8000 });
+    if (chk.text.includes('GONE')) { gone = true; break; }
+  }
+  return {
+    ok: accepted,
+    accepted,
+    gone,
+    dispatched: result.dispatched === true,
+    errorCode: result.errorCode || '',
+    note: gone ? '' : (accepted ? '设备已接受卸载，但包体仍在，可能被手机端云同步又推回来了' : '设备拒绝了卸载请求'),
+  };
+}
+
 /* ---------------- HTTP ---------------- */
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.mp4': 'video/mp4', '.ico': 'image/x-icon' };
 
@@ -778,6 +1185,29 @@ function sendJSON(res, obj, code = 200) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(body);
+}
+
+/* 把前端传来的相对路径（形如 2026-12-26/shot_xxx.png）解析成 OUT_ROOT 下的绝对路径。
+ * 返回 { ok, fp } 或 { ok:false, error, code }。
+ *
+ * 为什么不能再像老代码那样「先 path.normalize 再把 ../ 剥掉」：
+ * 那样 ../../server.js 会被剥成 server.js，虽然碰巧落回 captures 里没出事，
+ * 但语义上等于悄悄把一次越界请求改写成了一次合法请求 —— 用户看到的是
+ * 「文件不存在」，根本不知道自己在越界。宁可直白报 403。
+ */
+function resolveCapture(rel) {
+  if (!rel) return { ok: false, code: 400, error: '缺少文件路径' };
+  /* 绝对路径（C:/...、/etc/...、\\server\share）一律拒绝，
+     否则 path.join 会直接丢掉 OUT_ROOT 前缀。 */
+  if (path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || rel.startsWith('\\\\')) {
+    return { ok: false, code: 403, error: '路径越界：不接受绝对路径' };
+  }
+  const fp = path.resolve(OUT_ROOT, rel);
+  const relCheck = path.relative(OUT_ROOT, fp);
+  if (relCheck.startsWith('..') || path.isAbsolute(relCheck) || relCheck === '') {
+    return { ok: false, code: 403, error: '路径越界：只能访问 captures 目录内的文件' };
+  }
+  return { ok: true, fp };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -912,7 +1342,10 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/shot') {
       if (!state.connected) await detectDevice();
       if (!state.connected) return sendJSON(res, { ok: false, error: state.lastError });
-      const wantMono = url.searchParams.get('mono') !== '0';
+      /* 默认不转单绿：只有显式 ?mono=1 才转。
+         以前写成 !== '0'，也就是不带参数就当单绿 —— 任何外部调用
+         （curl / 第三方脚本）拿到手的都是被改过的像素，很容易误判。 */
+      const wantMono = url.searchParams.get('mono') === '1';
       const frame = await grabFrame({ mono: wantMono });
       if (!frame) return sendJSON(res, { ok: false, error: state.lastError });
       const dir = dayDir();
@@ -978,6 +1411,22 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(fp).pipe(res);
     }
 
+    if (p === '/api/agents') {
+      const r = await listInstalledAgents();
+      return sendJSON(res, r);
+    }
+
+    if (p === '/api/agents/uninstall' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let agent = {};
+      try { agent = JSON.parse(body || '{}'); } catch (_) {}
+      const source = agent.source === 'store' ? 'store' : 'develop';
+      if (!agent.agentId && !agent.dir) return sendJSON(res, { ok: false, error: '缺少要卸载的对象' }, 400);
+      const r = await uninstallAgent(agent.agentId, source, agent.dir);
+      return sendJSON(res, r, r.ok ? 200 : 500);
+    }
+
     if (p === '/api/openfolder') {
       const dir = url.searchParams.get('dir') || dayDir();
       if (process.platform === 'win32') spawn('explorer.exe', [dir.replace(/\//g, '\\')], { detached: true }).unref();
@@ -985,11 +1434,97 @@ const server = http.createServer(async (req, res) => {
       return sendJSON(res, { ok: true, dir });
     }
 
+    /* 在资源管理器里定位到某个具体文件（右键菜单「打开所在文件夹」用）。
+       和 openfolder 的区别：这里传的是文件相对路径，要落到文件本身被选中，
+       所以 Windows 走 explorer /select,<绝对路径>，别用打开目录的写法。 */
+    if (p === '/api/reveal') {
+      const g = resolveCapture(url.searchParams.get('rel') || '');
+      if (!g.ok) return sendJSON(res, { ok: false, error: g.error }, g.code);
+      const fp = g.fp;
+      if (!fs.existsSync(fp)) return sendJSON(res, { ok: false, error: '文件不存在' }, 404);
+      try {
+        if (process.platform === 'win32') {
+          /* /select, 后面必须紧跟路径，不能有空格 */
+          spawn('explorer.exe', ['/select,' + fp.replace(/\//g, '\\')], { detached: true }).unref();
+        } else if (process.platform === 'darwin') {
+          spawn('open', ['-R', fp], { detached: true }).unref();
+        } else {
+          spawn('xdg-open', [path.dirname(fp)], { detached: true }).unref();
+        }
+        return sendJSON(res, { ok: true, path: fp });
+      } catch (e) {
+        return sendJSON(res, { ok: false, error: e.message }, 500);
+      }
+    }
+
+    /* 只返回文件的本地绝对路径（右键菜单「复制文件路径」用）。
+       单独做一个接口而不是复用 reveal：reveal 会顺手弹出资源管理器，
+       复制路径不该有任何窗口副作用。 */
+    if (p === '/api/path') {
+      const g = resolveCapture(url.searchParams.get('rel') || '');
+      if (!g.ok) return sendJSON(res, { ok: false, error: g.error }, g.code);
+      if (!fs.existsSync(g.fp)) return sendJSON(res, { ok: false, error: '文件不存在' }, 404);
+      return sendJSON(res, { ok: true, path: g.fp });
+    }
+
+    /* 用系统默认程序打开文件（前端双击触发）。
+       走系统关联程序而不是浏览器新标签，用户要的是「双击就用看图软件/播放器打开」。 */
+    if (p === '/api/openfile') {
+      const g = resolveCapture(url.searchParams.get('rel') || '');
+      if (!g.ok) return sendJSON(res, { ok: false, error: g.error }, g.code);
+      const fp = g.fp;
+      if (!fs.existsSync(fp)) return sendJSON(res, { ok: false, error: '文件不存在' }, 404);
+      const st = fs.statSync(fp);
+      if (!st.isFile()) return sendJSON(res, { ok: false, error: '只能打开文件' }, 400);
+      try {
+        if (process.platform === 'win32') {
+          /* 用 cmd /c start 才能让系统把参数交给默认关联程序；
+             start 的第一个引号参数是窗口标题，必须留个空占位，
+             否则带空格的路径会被当成标题吞掉。 */
+          spawn('cmd', ['/c', 'start', '', fp.replace(/\//g, '\\')], { detached: true, windowsHide: true }).unref();
+        } else if (process.platform === 'darwin') {
+          spawn('open', [fp], { detached: true }).unref();
+        } else {
+          spawn('xdg-open', [fp], { detached: true }).unref();
+        }
+        log(`已打开 ${fp}`);
+        return sendJSON(res, { ok: true, path: fp });
+      } catch (e) {
+        return sendJSON(res, { ok: false, error: e.message }, 500);
+      }
+    }
+
+    /* 删除一个截图/录像文件。
+       安全边界：只允许删 OUT_ROOT 里面的东西，且必须已存在、必须是文件不是目录。
+       前端会先弹确认框，这里再做一次路径校验，双保险。 */
+    if (p === '/api/delete' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let arg = {};
+      try { arg = JSON.parse(body || '{}'); } catch (_) {}
+      const g = resolveCapture(arg.rel || '');
+      if (!g.ok) return sendJSON(res, { ok: false, error: g.error }, g.code);
+      const fp = g.fp;
+      try {
+        if (!fs.existsSync(fp)) return sendJSON(res, { ok: false, error: '文件已经不存在了' }, 404);
+        const st = fs.statSync(fp);
+        if (!st.isFile()) return sendJSON(res, { ok: false, error: '只能删除文件' }, 400);
+        fs.unlinkSync(fp);
+        log(`已删除 ${fp}`);
+        return sendJSON(res, { ok: true, rel: arg.rel, name: path.basename(fp) });
+      } catch (e) {
+        return sendJSON(res, { ok: false, error: e.message }, 500);
+      }
+    }
+
     if (p.startsWith('/captures/')) {
-      const fp = path.join(ROOT, decodeURIComponent(p));
-      if (fp.startsWith(OUT_ROOT) && fs.existsSync(fp)) {
-        res.writeHead(200, { 'Content-Type': MIME[path.extname(fp).toLowerCase()] || 'application/octet-stream' });
-        return fs.createReadStream(fp).pipe(res);
+      /* 这里原来是 path.join(ROOT, p) + startsWith(OUT_ROOT)，
+         有个隐患：字符串前缀比较会把 captures_evil 当成 captures 的子路径。
+         统一走 resolveCapture，路径判定用 path.relative，不给同前缀目录留缝。 */
+      const g = resolveCapture(decodeURIComponent(p.slice('/captures/'.length)));
+      if (g.ok && fs.existsSync(g.fp)) {
+        res.writeHead(200, { 'Content-Type': MIME[path.extname(g.fp).toLowerCase()] || 'application/octet-stream' });
+        return fs.createReadStream(g.fp).pipe(res);
       }
     }
 
@@ -1208,10 +1743,17 @@ function listenWithFallback() {
   server.listen(PORT, '127.0.0.1', onListening);
 }
 
-/* 双击 exe 会带一个黑窗口，先尝试用隐藏方式重启自己，再决定是否继续 */
-if (!relaunchHidden()) {
+/* 双击 exe 会带一个黑窗口，先尝试用隐藏方式重启自己，再决定是否继续。
+ * Electron 桌面版不需要这套：窗口本身就是界面，没有控制台要藏。
+ */
+if (IS_ELECTRON || EMBEDDED) {
+  listenWithFallback();
+} else if (!relaunchHidden()) {
   listenWithFallback();
 }
+
+/* Electron 宿主需要知道端口，导出出去 */
+module.exports = { getPort: () => PORT, server, IS_ELECTRON };
 
 /* 退出时一定要杀掉 screenrecord 子进程，不然设备上会一直编码耗电 */
 const killAll = () => { try { stopLive(); } catch (_) {} };

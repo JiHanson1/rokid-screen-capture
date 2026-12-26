@@ -22,3 +22,13 @@ dist/logs/
 
 # exe 走 Releases，仓库只留源码
 dist/*.exe
+
+# ---------- 构建/调试临时目录（别提交，体积大且可重建） ----------
+# _estage 是 build.js 中途展开的 electron 运行时（约 240MB）
+_estage/
+dist_new/
+dist_tmp/
+
+# 一次性探针脚本（本地排障用，不属于产品代码）
+_probe_*.js
+_probe_*.py
