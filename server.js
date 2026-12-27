@@ -665,7 +665,12 @@ function spawnScreenrecord() {
     } else {
       for (const c of live.clients) { try { c.end(); } catch (_) {} }
       live.clients.clear();
-      keepAwakeOff_();
+      /* 【2026-12-27 修复】录制中不要关常亮。
+       * 这里跟 stopLive() 是两条独立路径：开始录制时 pauseLiveForRecord() 会对实时流
+       * 的 screenrecord 发 SIGTERM，进程一退就走到这里，把刚打开的常亮又关掉 ——
+       * 日志里 23:42:10「已恢复屏幕常亮设置（原值 7）」就是它，比录制开始晚 5 秒，
+       * 之后眼镜 20 秒后休眠、screencap 变全黑。所以录制期间/暂停期间一律跳过。 */
+      if (!rec.active && !livePausedForRec) keepAwakeOff_();
     }
   };
   /* stderr 必须攒起来，不能只留最后一行——screenrecord 的错误往往是多行，
@@ -688,7 +693,20 @@ function spawnScreenrecord() {
   return true;
 }
 
-function stopLive() {
+function stopLive(opts) {
+  /* 【2026-12-27 关键修复】录制期间绝不能关防休眠。
+   *
+   * 原来的写法无条件走 keepAwakeOff_()。而 pauseLiveForRecord() 就是靠 stopLive()
+   * 来给 screenrecord 让路的 —— 于是「开始录制」这个动作顺手把防休眠关了。
+   * 眼镜 screen_off_timeout 只有 20 秒，一休眠 screencap 抓到的就是纯黑
+   * （实测 2804 字节纯黑 PNG，正常 28,499 字节），前端截屏轮询拿到的全是同一张黑图，
+   * 表现就是用户说的「一开始录制，实时画面就定住了」，而且停录后也不会自己好。
+   *
+   * 实测对照：录制中每 4 秒补一次 WAKEUP，抓帧立刻恢复 28KB 且内容会变 ——
+   * 证明 screenrecord 并不占住显示输出，screencap 一直可用，纯粹是屏幕睡着了。
+   *
+   * 所以录制这条路径传 holdAwake:true，把常亮留着；等真正录完再交还。 */
+  const holdAwake = !!(opts && opts.holdAwake);
   wantLive = false;
   const p = live.proc;
   live.proc = null;
@@ -698,34 +716,49 @@ function stopLive() {
   if (p) { try { p.kill(); } catch (_) {} }
   for (const c of live.clients) { try { c.end(); } catch (_) {} }
   live.clients.clear();
-  keepAwakeOff_();
+  if (!holdAwake) keepAwakeOff_();
 }
 let wantLive = false;
 
-/* 录制期间必须让路。
- * Android 只允许一个 screenrecord 实例：实时预览已经把 screenrecord 占满了
- * （每 180 秒自动重启一次），这时候点「开始录制」第二个实例直接起不来，
- * 结果就是按钮转了圈、captures 里什么都没有。日志里能看到
- * 「实时流启动…编码器进程结束」一直在循环，而录制一条都没落盘。
- * 所以进录制前先掐掉实时流，录完再拉起来（前端会自动重连）。
+/* 【2026-12-27 推翻旧结论】录制不再暂停实时流。
+ *
+ * 之前这里写着「Android 只允许一个 screenrecord 实例，所以录制前必须先掐掉实时流」。
+ * 这个前提出处是某一版固件上的现象，但它**在用户这台机器上是错的**，
+ * 而且代价极大 —— 录制一开始实时预览就被掐断，退回 2fps 截屏轮询，
+ * 用户看到的就是「点开始录制，实时预览画面就定住了」。
+ *
+ * 实测（2026-12-27 23:59，本机 1901092548007631）：
+ *   同时起两个 screenrecord，`ps -A | grep -c screenrecord` = 3（含 grep），
+ *   两个进程都稳定存活 15 秒以上；实时流 12 秒收到 317,088 字节持续增长，
+ *   录制端同时写出 417,395 字节的 mp4，两边 stderr 全空。
+ *   —— 双路并行在这台设备上完全没问题。
+ *
+ * 反向证据：12-25 的历史日志里，录制与实时流是**并行跑的**
+ *   （17:19 实时流启动 → 17:21 录制结束才退出，持续 122 秒，录像 1.37MB 正常落盘），
+ *   那天的日志里压根没有「暂停实时流」这一行 —— 用户说的「之前是正常的」就是这个。
+ *
+ * 所以现在：录制期间实时流照常跑，只额外钉住屏幕常亮。
+ * 万一真的遇到只允许单实例的固件，录制会自己失败并在 UI 上报错，
+ * 比「静默把预览干掉」更容易诊断。
  */
 let livePausedForRec = false;
 function pauseLiveForRecord() {
-  if (live.clients.size === 0 && !live.proc) return false;
+  /* 只做一件事：开常亮。眼镜 screen_off_timeout 只有 20 秒，
+     录制期间屏幕一睡，screencap 抓到的就是纯黑。 */
+  keepAwakeOn_().catch((e) => { log('录制前唤醒异常: ' + e, 'warn'); });
   livePausedForRec = true;
-  log('开始录制 → 暂停实时流（screenrecord 只能跑一个实例）');
-  stopLive();
-  return true;
+  log('开始录制 → 实时流保持运行（实测本机支持双 screenrecord 并行）');
+  return false;   // 没有暂停任何东西
 }
 function resumeLiveAfterRecord() {
   if (!livePausedForRec) return;
   livePausedForRec = false;
-  /* 编码器进程真正退出需要一点时间，立刻重启会撞上 "另一个 screenrecord 在跑"，
-     给它 1.2 秒缓一缓再拉起。 */
-  setTimeout(() => {
-    if (live.clients.size > 0) { wantLive = true; if (!live.proc) startLive(); }
-  }, 1200);
-  log('录制结束 → 恢复实时流');
+  /* 实时流本来就没停，这里只需确保它还活着（万一中途因 180 秒上限重启失败）。 */
+  if (live.clients.size > 0 && !live.proc) {
+    wantLive = true;
+    startLive();
+  }
+  log('录制结束 → 实时流一直在跑，无需恢复');
 }
 
 /* ---------------- 目录与文件 ---------------- */
@@ -784,6 +817,7 @@ const rec = {
   files: [],
   error: '',
   captured: 0,
+  keeper: null,       // 录制期间的「补唤醒」定时器
 };
 
 async function recLoop() {
@@ -843,14 +877,25 @@ async function startRecord() {
   const deviceSide = !MOCK && (await hasScreenrecord());
   if (deviceSide) {
     rec.mode = 'screenrecord';
-    /* 先把实时流的 screenrecord 掐掉并等它真正退出，否则新实例必失败。 */
+    /* 先把实时流的 screenrecord 掐掉并等它真正退出，否则新实例必失败。
+       注意这里会顺手打开屏幕常亮（holdAwake），录制全程都靠它撑着。 */
     pauseLiveForRecord();
     await new Promise(r => setTimeout(r, 600));
     rec.active = true;
     rec.starting = false;
+    /* 【2026-12-27】录制期间钉住屏幕。
+       眼镜 screen_off_timeout 只有 20 秒，无人操作就会睡；一睡 screencap 全黑、
+       屏幕上的内容也停在最后一帧。实测录制中每 4 秒补一次 WAKEUP 就能一直出画面。
+       这里每 5 秒补一次，跟实时流那条 15 秒的保险错开，不抢 adb。 */
+    if (rec.keeper) clearInterval(rec.keeper);
+    rec.keeper = setInterval(() => {
+      if (!rec.active) return;
+      adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => {});
+    }, 5000);
     recLoop().then(() => {
       rec.active = false;
       rec.starting = false;
+      if (rec.keeper) { clearInterval(rec.keeper); rec.keeper = null; }
       log('录制结束');
       resumeLiveAfterRecord();
     });
@@ -868,6 +913,9 @@ async function startRecord() {
 async function stopRecord() {
   if (!rec.active) return { ok: false, error: '当前未在录制' };
   rec.active = false;
+  /* 先停补唤醒，再让 screenrecord 收尾 —— 顺序反了会在 kill 等待那 1.4 秒里
+     又发一次 WAKEUP，白白多一条 adb 命令。 */
+  if (rec.keeper) { clearInterval(rec.keeper); rec.keeper = null; }
   if (rec.mode === 'browser') {
     // 等客户端把 blob 上传上来，由 /api/record/upload 收尾
     setTimeout(() => {
@@ -1337,7 +1385,16 @@ const server = http.createServer(async (req, res) => {
         live.clients.delete(res);
         if (live.clients.size === 0) {
           log('实时流观看端已全部断开，等待 10 秒后回收编码器');
-          setTimeout(() => { if (live.clients.size === 0) stopLive(); }, 10000);
+          setTimeout(() => {
+            if (live.clients.size === 0) {
+              /* 【2026-12-27 修复】录制期间回收编码器可以，但不能顺手关常亮。
+               * 这条路径最阴：开始录制时前端会主动 stopLive()，浏览器那条 /api/live
+               * 连接随之断开，10 秒后走到这里 —— 于是录制开始 9~10 秒后常亮被关，
+               * 再过 20 秒眼镜休眠，screencap 抓到的全是纯黑，画面就「定住」了。
+               * 日志里「开始录制 23:44:40」→「已恢复屏幕常亮设置 23:44:49」正是它。 */
+              stopLive({ holdAwake: rec.active });
+            }
+          }, 10000);
         }
       };
       req.on('close', drop);

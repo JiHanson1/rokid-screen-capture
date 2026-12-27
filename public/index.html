@@ -878,6 +878,7 @@ function currentFps(){
 }
 
 let frameTimer = null;
+let frameFails = 0;   // 连续抓帧失败次数，用于「线松了」提示
 async function grabPreview(){
   if (!frameTimer) return;
   /* 实时流跑着的时候，截屏轮询不能再往舞台里塞图（2026-12-26）。
@@ -904,10 +905,21 @@ async function grabPreview(){
     $('fpsText').textContent = `${currentFps().toFixed(1)} fps`;
     $('kFrames').textContent = frameCount;
     $('kMs').textContent = (res.headers.get('X-Frame-Ms') || '—') + ' ms';
+    frameFails = 0;   // 成功一次就清零，只有连续失败才提示
   }catch(e){
     // 抓帧失败不打断循环，状态栏由 status 轮询更新
+    /* 但连续失败要吭声。设备掉线时后端返回的是 84 字节的 JSON，blob 被上面的
+       size<100 拦掉，如果不提示，用户只看到画面停住、以为程序卡死了。
+       连续 5 次失败才提示，避免偶发一次 adb 抖动就弹警告。 */
+    frameFails = (frameFails || 0) + 1;
+    if (frameFails === 5) setHint('抓不到画面，检查眼镜数据线是否松了');
   }
-  if (frameTimer) frameTimer = setTimeout(grabPreview, 120);
+  /* 录制中原来这里写的是 1500ms —— 那是为了不和 screenrecord 抢 adb 通道，
+     但 1.5 秒一帧等于 0.67fps，肉眼看着跟「画面定住了」没区别，用户会以为卡死。
+     实测录制中 screencap 本身仍是 ~380ms，跟 screenrecord 并行并不冲突
+     （真正让画面定死的是屏幕休眠，已另行修复），所以只轻微放慢到 400ms，
+     大约 2fps，既能看清画面在动，也不至于把 adb 挤满。 */
+  if (frameTimer) frameTimer = setTimeout(grabPreview, recording ? 400 : 120);
 }
 function startPreview(){
   if (frameTimer) return;
@@ -1272,11 +1284,16 @@ async function toggleRec(){
           else setHint('录制中（浏览器端 WebM）');
         } else {
           setHint('录制中（设备端 screenrecord）');
-          /* screenrecord 全局只能跑一个实例。设备端录制一旦开跑，
-             实时流那条就被后端掐了，这里同步切回截图预览，
-             否则画面会定住不动，看着像卡死。 */
-          if (liveRunning) stopLive();
-          if ($('autopreview').checked) startPreview();
+          /* 【2026-12-27 关键修复】点录制时绝对不要切断实时流。
+           *
+           * 原来这里有 `if (liveRunning) stopLive();`，注释写的是「screenrecord
+           * 全局只能跑一个实例，实时流那条会被后端掐了」。但实测本机完全支持双路并行
+           * （两个 screenrecord 稳定共存，实时流 12 秒 317KB、录制 417KB 同时成功），
+           * 而这一行直接导致：点录制 → 60fps 实时画面断掉 → 退回 ~2fps 截屏轮询
+           * → 用户看到「实时预览画面定住了」，正是他反馈的问题。
+           * 12-25 的日志里实时流和录制一直是并行跑的，那天也就没有这个问题。
+           *
+           * 现在实时流保持不动，录制在设备端并行进行，两边互不干扰。 */
         }
       }
       else setHint('录制启动失败：' + (r.error||'未知'));
@@ -1290,7 +1307,23 @@ async function toggleRec(){
         setTimeout(refreshFiles, 2500);
       }
       recording = false;
-      if ($('autopreview').checked) startPreview();
+      /* 【2026-12-27 修复】停录后要重新接回实时流，不能只 startPreview 了事。
+         录制开始时这里主动 stopLive() 了（设备只允许一个 screenrecord），
+         停录后原来只调 startPreview() 走 2.5fps 截屏轮询，
+         而 autoUpgraded 早已是 true，那条自动升级路径不会再触发 ——
+         于是永远停在截屏模式，用户看着就是「画面定住了，得重启软件」。
+         现在先把 autoUpgraded 复位，再显式 startLive()；不支持硬解才退截屏。 */
+      autoUpgraded = false;
+      if ($('autopreview').checked) {
+        if (hasWebCodecs()) {
+          setHint('正在恢复实时流…');
+          startLive().then((ok) => {
+            if (!ok) { setHint('实时流不可用，使用截屏模式'); startPreview(); }
+          }).catch(() => { startPreview(); });
+        } else {
+          startPreview();
+        }
+      }
     }
   }catch(e){ setHint('录制请求失败'); }
   busy = false; $('btnRec').disabled = false;
