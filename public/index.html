@@ -450,7 +450,9 @@ const api = {
   status: () => fetch('/api/status').then(r => r.json()),
   connect: () => fetch('/api/connect', {method:'POST'}).then(r => r.json()),
   shot: (mono) => fetch('/api/shot?mono=' + (mono?1:0), {method:'POST'}).then(r => r.json()),
-  recStart: () => fetch('/api/record/start', {method:'POST'}).then(r => r.json()),
+  /* 把当前单绿开关带给后端：设备端 screenrecord 录的是原色帧，
+     后端拿到 mono=1 才会在录制结束后用 ffmpeg 转单绿。 */
+  recStart: () => fetch('/api/record/start?mono=' + (mono?1:0), {method:'POST'}).then(r => r.json()),
   recStop: () => fetch('/api/record/stop', {method:'POST'}).then(r => r.json()),
   files: () => fetch('/api/files').then(r => r.json()),
   agents: () => fetch('/api/agents').then(r => r.json()),
@@ -640,12 +642,26 @@ function applyStatus(s){
     recStartedAt = 0;
     badge.style.display = s.connected ? 'block' : 'none';
     badge.className = 'badge';
-    /* 实时流模式下 currentFps() 统计的是截屏轮询，永远是 0；
-       这里改成读硬解窗口帧率，两套模式才都显示真实数字。 */
-    const shownFps = liveRunning ? (liveWin.length / 2) : currentFps();
-    badge.textContent = `${liveRunning ? '实时' : '截屏'} ${shownFps.toFixed(1)} fps`;
+    /* 【2026-12-31】开了单绿的录制，录完还要跑 ffmpeg 转一遍。
+       这段时间「录制中」已经结束了，如果只显示 fps，用户会以为视频没变绿。
+       所以抢在 fps 前面把它播出来，转完自然消失。 */
+    if (r.converting) {
+      const tot = r.convTotal || 1, done = r.convDone || 0;
+      badge.textContent = tot > 1 ? `● 正在转单绿 ${done}/${tot}…` : '● 正在转单绿…';
+      badge.className = 'badge rec';
+    } else if (r.greenError) {
+      badge.textContent = '单绿转换失败';
+      badge.className = 'badge';
+    } else {
+      /* 实时流模式下 currentFps() 统计的是截屏轮询，永远是 0；
+         这里改成读硬解窗口帧率，两套模式才都显示真实数字。 */
+      const shownFps = liveRunning ? (liveWin.length / 2) : currentFps();
+      badge.textContent = `${liveRunning ? '实时' : '截屏'} ${shownFps.toFixed(1)} fps`;
+    }
     $('btnRec').innerHTML = '开始录制 <span style="color:var(--muted);font-size:11px">R</span>';
     $('btnRec').className = 'rec';
+    /* 正在转换时禁掉录制按钮，避免上一段还没转完就开下一段（后端也会拒）。 */
+    if (r.converting) $('btnRec').disabled = true;
   }
   if (s.logs && s.logs.length){
     const box = $('logs');
@@ -1303,7 +1319,7 @@ async function toggleRec(){
       if (recMode === 'browser'){
         await stopBrowserRecord();
       } else {
-        setHint('录制已结束，正在拉回电脑…');
+        setHint(mono ? '录制已结束，正在拉回并转单绿…' : '录制已结束，正在拉回电脑…');
         setTimeout(refreshFiles, 2500);
       }
       recording = false;
@@ -1586,7 +1602,7 @@ $('btnMono').onclick = () => {
   $('btnMono').classList.toggle('primary', mono);
   $('btnMono').textContent = mono ? '单绿校色 · 开' : '单绿校色';
   setHint(mono
-    ? '按亮度重映射成纯绿（对照眼镜真实观感）'
+    ? '按亮度重映射成纯绿（对照眼镜真实观感）· 录制也会转单绿'
     : '已关闭 → 设备原始像素，该是什么色就是什么色');
   /* 画布/预览图里存的永远是原色，开关只动 CSS 滤镜类 —— 即点即变，不用等下一帧，
      也绝不会出现「反复开关颜色越来越暗」的二次劣化。 */

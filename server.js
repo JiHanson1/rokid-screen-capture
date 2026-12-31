@@ -94,6 +94,30 @@ function resolveAdb() {
 const ADB = resolveAdb();
 const ADB_BUNDLED = ADB.startsWith(ROOT);
 
+/* ---------------- ffmpeg 定位（录制后转单绿用） ----------------
+ * 和 adb 一样：先找随包的 bin/ffmpeg.exe，别人解压就能用；没有再看 PATH。
+ * 找不到不是致命错 —— 录制照常出原色视频，只是单绿那一步跳过（见 greenifyRecordings）。
+ */
+function resolveFfmpeg() {
+  if (process.env.FFMPEG && fs.existsSync(process.env.FFMPEG)) return process.env.FFMPEG;
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [
+    path.join(ROOT, 'bin', exe),          // 随包自带
+    path.join(APP_DIR, 'bin', exe),       // 源码模式
+    'C:\\ffmpeg\\bin\\ffmpeg.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs\\ffmpeg\\bin\\ffmpeg.exe'),
+  ];
+  for (const c of candidates) { try { if (c && fs.existsSync(c)) return c; } catch (_) {} }
+  return exe; // 交给 PATH
+}
+const FFMPEG = resolveFfmpeg();
+function ffmpegAvailable() {
+  try {
+    if (path.isAbsolute(FFMPEG)) return fs.existsSync(FFMPEG);
+    return true;   // 走 PATH，只能等真正调用时才知道
+  } catch (_) { return false; }
+}
+
 /* ---------------- 小工具 ---------------- */
 function runBin(args, { timeout = 20000, maxBuffer = 64 << 20 } = {}) {
   return new Promise((resolve) => {
@@ -221,13 +245,17 @@ function rawToRGBA(buf) {
   return { w, h, rgba: out, format: fmt.name };
 }
 
-/** 转成真·单绿：亮度映射到绿色通道，红蓝归零 */
+/** 转成真·单绿：亮度映射到绿色通道，红蓝归零
+ *  系数三处必须完全一致：这里 / public/index.html 的 #monoGreen 滤镜 / ffmpeg 的 colorchannelmixer。
+ *  改一个就得同步另两个，否则「预览绿、截图绿、录像不绿」这种错位又会出现。 */
+const GREEN_LUMA = { r: 0.299, g: 0.587, b: 0.114, boost: 1.06 };
 function toGreen(w, h, rgba) {
   const out = Buffer.alloc(rgba.length);
+  const { r: kr, g: kg, b: kb, boost } = GREEN_LUMA;
   for (let i = 0; i < w * h; i++) {
     const o = i * 4;
-    const lum = (0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]) | 0;
-    const g = Math.min(255, Math.round(lum * 1.06));
+    const lum = (kr * rgba[o] + kg * rgba[o + 1] + kb * rgba[o + 2]) | 0;
+    const g = Math.min(255, Math.round(lum * boost));
     out[o] = 0; out[o + 1] = g; out[o + 2] = 0; out[o + 3] = 255;
   }
   return out;
@@ -816,9 +844,117 @@ const rec = {
   startedAt: 0,
   files: [],
   error: '',
+  greenError: '',     // 单绿转换的单独错误，不跟录制错误混在一起
   captured: 0,
   keeper: null,       // 录制期间的「补唤醒」定时器
+  mono: false,        // 本轮录制是否开了单绿校色（决定录完要不要转绿）
+  converting: false,  // 录制结束后是否正在跑 ffmpeg 转单绿
+  convTotal: 0,       // 本次要转几段
+  convDone: 0,        // 已转完几段（前端显示 1/3 这种进度）
 };
+
+/* 【2026-12-31 新增】把录好的 mp4 转成单绿。
+ *
+ * 为什么必须做这一步：单绿校色原本只是页面上的一个 CSS 滤镜（#monoGreen），
+ * 挂在预览画布上，纯粹是「看起来绿」。而录制走的是设备端 `adb shell screenrecord`，
+ * 直接扒眼镜屏幕的原始帧再硬件编码，整条链路根本不经过浏览器 —— CSS 滤镜碰不到它。
+ * 所以开单绿录出来的视频一直是原色，用户会以为功能坏了。
+ *
+ * 实现：录完拉回本地后，用 ffmpeg 的 colorchannelmixer 逐像素重算，
+ * 系数与 toGreen() / #monoGreen 完全同一套：
+ *   out_r = 0
+ *   out_g = 0.299R + 0.587G + 0.114B，再 ×1.06（超过 1 就当 1 处理，和 Math.min(255,…) 等价）
+ *   out_b = 0
+ * colorchannelmixer 的 rr/gg/bb 等是「输出通道 = 各输入通道的加权和」，第 4 个参数是 alpha。
+ * 这里 rr=rg=rb=0（红通道输出恒 0），gr/gg/gb 取亮度系数并乘 boost，br=bg=bb=0。
+ *
+ * 转完写回同名文件（先写临时文件再 rename），这样文件列表、缩略图、下载链接都不用动。
+ */
+const FFMPEG_GREEN_FILTER = (() => {
+  const { r, g, b, boost } = GREEN_LUMA;
+  const f = (x) => x.toFixed(6);
+  // rr:rg:rb:ra  gr:gg:gb:ga  br:bg:bb:ba  ar:ag:ab:aa
+  return `colorchannelmixer=rr=0:rg=0:rb=0:ra=0:` +
+         `gr=${f(r * boost)}:gg=${f(g * boost)}:gb=${f(b * boost)}:ga=0:` +
+         `br=0:bg=0:bb=0:ba=0:` +
+         `ar=0:ag=0:ab=0:aa=1`;
+})();
+
+function convertOneToGreen(srcPath) {
+  return new Promise((resolve) => {
+    const tmpPath = srcPath.replace(/\.mp4$/i, '') + '.__green.mp4';
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', srcPath,
+      '-vf', FFMPEG_GREEN_FILTER,
+      /* crf 16 + veryfast：录屏画面大部分是纯黑背景 + 亮绿文字，
+         crf 16 能把文字边缘的绿阶保住，veryfast 保证转换不拖太久（实测 15 秒片子约 1 秒）。 */
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'copy',
+      '-movflags', '+faststart',
+      tmpPath,
+    ];
+    const p = spawn(FFMPEG, args, { windowsHide: true });
+    let err = '';
+    let done = false;
+    // 一段 180 秒的 480x640 视频，veryfast 一般 20~40 秒内完成。给足 10 分钟余量。
+    const timer = setTimeout(() => { if (!done) { try { p.kill(); } catch (_) {} } }, 600000);
+    p.stderr.on('data', (d) => { err += d.toString(); if (err.length > 4000) err = err.slice(-4000); });
+    p.on('error', (e) => { done = true; clearTimeout(timer); resolve({ ok: false, err: String(e) }); });
+    p.on('close', (code) => {
+      done = true; clearTimeout(timer);
+      if (code !== 0) {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+        return resolve({ ok: false, err: err.trim() || ('ffmpeg 退出码 ' + code) });
+      }
+      try {
+        const before = fs.statSync(srcPath).size;
+        fs.unlinkSync(srcPath);
+        fs.renameSync(tmpPath, srcPath);
+        const after = fs.statSync(srcPath).size;
+        resolve({ ok: true, before, after });
+      } catch (e) {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+        resolve({ ok: false, err: '替换文件失败：' + e.message });
+      }
+    });
+  });
+}
+
+/** 把本次录制产生的 mp4 逐段转单绿。失败不静默：写日志 + 标记 rec.error，让用户看得见。 */
+async function greenifyRecordings() {
+  const targets = rec.files.filter((f) => f.kind === 'mp4');
+  if (!targets.length) return;
+  if (!ffmpegAvailable()) {
+    rec.greenError = '找不到 ffmpeg，单绿转换已跳过（视频保持原色）';
+    log('单绿转换跳过：找不到 ffmpeg。把 ffmpeg.exe 放到 bin/ 下，或装到 PATH。', 'warn');
+    return;
+  }
+  rec.converting = true;
+  rec.convTotal = targets.length;
+  rec.convDone = 0;
+  log(`开始把 ${targets.length} 段录像转成单绿…`);
+  let okCount = 0;
+  for (const f of targets) {
+    const fp = path.join(rec.dir, f.name);
+    if (!fs.existsSync(fp)) { rec.convDone += 1; continue; }
+    const r = await convertOneToGreen(fp);
+    rec.convDone += 1;
+    if (r.ok) {
+      okCount += 1;
+      f.size = r.after;
+      f.green = true;    // 前端可以据此在文件列表上打个「绿」标
+      log(`单绿转换完成 ${f.name}（${(r.before / 1048576).toFixed(2)} → ${(r.after / 1048576).toFixed(2)} MB）`);
+    } else {
+      rec.greenError = `「${f.name}」转换失败：${r.err.split('\n')[0]}`;
+      log('单绿转换失败：' + r.err.split('\n').slice(0, 2).join(' '), 'error');
+    }
+  }
+  rec.converting = false;
+  if (okCount) log(`单绿转换结束，${okCount}/${targets.length} 段成功`);
+}
 
 async function recLoop() {
   while (rec.active) {
@@ -863,16 +999,22 @@ async function hasScreenrecord() {
   return /screenrecord/.test(chk.text);
 }
 
-async function startRecord() {
+async function startRecord(opts) {
+  const wantMono = !!(opts && opts.mono);
   if (rec.active || rec.starting) return { ok: false, error: '已在录制中' };
+  if (rec.converting) return { ok: false, error: '上一段录像还在转单绿，等它转完再录' };
   rec.starting = true;
   rec.error = '';
+  rec.greenError = '';
+  rec.mono = wantMono;
+  rec.converting = false;
   rec.seg = 0;
   rec.files = [];
   rec.captured = 0;
   rec.startedAt = Date.now();
   rec.ts = stamp();
   rec.dir = dayDir();
+  if (wantMono) log('本次录制已开启单绿校色，录完会自动转成单绿（设备端 screenrecord 拿到的是原色帧）');
 
   const deviceSide = !MOCK && (await hasScreenrecord());
   if (deviceSide) {
@@ -892,12 +1034,22 @@ async function startRecord() {
       if (!rec.active) return;
       adbQuick(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => {});
     }, 5000);
-    recLoop().then(() => {
+    recLoop().then(async () => {
       rec.active = false;
       rec.starting = false;
       if (rec.keeper) { clearInterval(rec.keeper); rec.keeper = null; }
       log('录制结束');
+      /* 【2026-12-31】开了单绿就在这里转。必须放在 resumeLiveAfterRecord() 之前吗？
+         不必 —— 转换是纯本地 ffmpeg 进程，跟 adb 无关，实时流可以先恢复。
+         但转换可能跑几十秒，所以两者并行：先还实时流给用户看，再慢慢转。 */
       resumeLiveAfterRecord();
+      if (rec.mono) {
+        rec.converting = true;
+        greenifyRecordings().catch((e) => {
+          rec.converting = false;
+          log('单绿转换异常：' + e, 'error');
+        });
+      }
     });
     return { ok: true, mode: rec.mode, dir: rec.dir, ts: rec.ts };
   }
@@ -1333,6 +1485,8 @@ const server = http.createServer(async (req, res) => {
         recording: {
           active: rec.active, mode: rec.mode, seg: rec.seg, startedAt: rec.startedAt,
           files: rec.files, error: rec.error, bitrate: rec.bitrate, ts: rec.ts,
+          mono: rec.mono, converting: rec.converting, greenError: rec.greenError || '',
+          convTotal: rec.convTotal, convDone: rec.convDone,
         },
         logs: state.logs.slice(-40),
         outRoot: OUT_ROOT,
@@ -1449,7 +1603,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/record/start') {
       if (!state.connected) await detectDevice();
       if (!state.connected) return sendJSON(res, { ok: false, error: state.lastError });
-      const r = await startRecord();
+      /* 前端把当前的单绿开关状态带上来。不开就传 0 / 不传，行为跟以前完全一样。 */
+      const mono = url.searchParams.get('mono') === '1';
+      const r = await startRecord({ mono });
       return sendJSON(res, r);
     }
     if (p === '/api/record/stop') {
